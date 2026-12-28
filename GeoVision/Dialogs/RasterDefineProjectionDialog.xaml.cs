@@ -168,6 +168,17 @@ namespace GeoVision.Dialogs
             }
 
             string extension = Path.GetExtension(input);
+            try
+            {
+                using var dataset = Gdal.Open(input, Access.GA_ReadOnly)
+                    ?? throw new InvalidDataException("无法读取源影像。");
+                RasterGeoreferenceGuard.ValidateDefinition(dataset);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "需要真实地理定位", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
             if (!extension.Equals(".tif", StringComparison.OrdinalIgnoreCase) &&
                 !extension.Equals(".tiff", StringComparison.OrdinalIgnoreCase))
             {
@@ -195,7 +206,8 @@ namespace GeoVision.Dialogs
                         MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
-                output = Path.GetFullPath(output);
+                try { output = Path.GetFullPath(output); }
+                catch (Exception ex) { MessageBox.Show(this, $"输出路径无效：{ex.Message}", "定义投影"); return; }
                 if (string.IsNullOrWhiteSpace(Path.GetExtension(output)))
                     output += ".tif";
                 string outputExtension = Path.GetExtension(output);

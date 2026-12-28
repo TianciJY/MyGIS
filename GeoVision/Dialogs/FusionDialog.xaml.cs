@@ -21,18 +21,31 @@ namespace GeoVision.Dialogs
         // Empirical scale used to train bestGF7-gate.pth. Runtime inference
         // estimates the input product's scale relative to this GF7 domain.
         internal const double DefaultFloatScale = 2047d;
+        // Limit outer raster reads; model tiles (256), overlap (32), precision
+        // and normalization are deliberately unchanged.
+        internal const int OuterBlockSize = 4096;
         private const double RecommendedSpaceMultiplier = 1.20;
         private const long RecommendedSpacePaddingBytes = 512L * 1024L * 1024L;
         private static readonly Regex PercentRegex = new(
             @"(?<percent>\d+(?:\.\d+)?)%",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private const string BatchEventPrefix = "BATCH_EVENT ";
+        private FusionBackend _backend;
+        private bool _methodInitialized;
+        private readonly Dictionary<FusionBackend, string> _scales = new()
+        {
+            [FusionBackend.Original] = "",
+            [FusionBackend.P15Control] = "",
+            [FusionBackend.P15GF2] = "1023"
+        };
 
         public FusionRequest? Request { get; private set; }
 
-        public FusionDialog(IReadOnlyList<RasterLayerInfo>? availableLayers = null)
+        public FusionDialog(IReadOnlyList<RasterLayerInfo>? availableLayers = null,
+                            FusionBackend backend = FusionBackend.Original)
         {
             InitializeComponent();
+            MethodBox.SelectedIndex = (int)backend;
 
             if (availableLayers is { Count: > 0 })
             {
@@ -46,42 +59,79 @@ namespace GeoVision.Dialogs
             }
         }
 
+        internal static bool IsP15(FusionBackend backend) => backend is FusionBackend.P15Control or FusionBackend.P15GF2;
+        internal static double GetDefaultScale(FusionBackend backend) => backend == FusionBackend.P15GF2 ? 1023d : DefaultFloatScale;
+        internal static string GetMethodName(FusionBackend backend) => backend switch
+        {
+            FusionBackend.P15Control => "P15-Control（GF7）",
+            FusionBackend.P15GF2 => "P15-Control（GF2 · 300轮）",
+            _ => "原融合算法（GF7）"
+        };
+
+        private void OnMethodChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            if (MethodBox.SelectedItem is not System.Windows.Controls.ComboBoxItem item ||
+                !Enum.TryParse(item.Tag?.ToString(), out FusionBackend selected)) return;
+            if (_methodInitialized) _scales[_backend] = FloatScaleBox.Text;
+            _backend = selected;
+            _methodInitialized = true;
+            FloatScaleBox.Text = _scales[selected];
+            Title = "影像融合 — " + GetMethodName(selected);
+            RunFusionButton.Content = IsP15(selected) ? "开始P15融合" : "开始融合";
+            bool gf2 = selected == FusionBackend.P15GF2;
+            ScaleHint.Text = gf2 ? "默认1023" : "留空自动";
+            FloatScaleBox.ToolTip = gf2
+                ? "GF2训练尺度为1023；留空仍使用1023，不调用GF7自动估算。输入应为原始DN，非0–255显示图。"
+                : "填写正数时按该固定值缩放；留空时根据输入影像自动估算。";
+            string inputs = "输入：已配准、同尺寸/坐标网格的4波段上采样MS（B/G/R/NIR）与1波段PAN，不需要原生低分辨率MS。请按卫星选择模型，不会自动识别。";
+            InputHint.Text = inputs + (IsP15(selected)
+                ? " P15保持256不重叠特征分块，外层4K重叠读取、裁边写出；FP32，GPU预算约8GiB。"
+                : " 原融合算法的分块及精度策略保持不变。") + (gf2
+                ? " GF2使用从零训练300轮的权重，默认除以1023；不会裁掉大于1023的输入值。"
+                : " float_scale留空自动估算；填写则使用指定值。");
+        }
+
         internal static string GetPythonExe()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string exe = Path.Combine(baseDir, "python_env", "runtime", "python", "python.exe");
+            string exe = Path.Combine(GetBundledRuntimeRoot(), "python", "python.exe");
             return File.Exists(exe) ? exe : "python";
         }
 
-        internal static string GetScriptPath()
+        internal static string GetScriptPath(FusionBackend backend = FusionBackend.Original)
         {
-            return Path.Combine(GetBundledFusionRoot(), "test.py");
+            return Path.Combine(GetBundledFusionRoot(),
+                IsP15(backend) ? "p15_infer.py" : "test.py");
         }
 
-        internal static string GetModelPath()
+        internal static string GetModelPath(FusionBackend backend = FusionBackend.Original)
         {
-            return Path.Combine(GetBundledFusionRoot(), "bestGF7-gate.pth");
+            return backend switch
+            {
+                FusionBackend.P15Control => Path.Combine(GetBundledFusionRoot(), "p15_control", "P15-Control-e010.pth"),
+                FusionBackend.P15GF2 => Path.Combine(GetBundledFusionRoot(), "p15_control", "P15-Control-GF2-e300.pth"),
+                _ => Path.Combine(GetBundledFusionRoot(), "bestGF7-gate.pth")
+            };
         }
 
         private static string GetBundledFusionRoot()
         {
-            string bundledRoot = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "python_env",
-                "runtime",
-                "fusion_model");
-            if (Directory.Exists(bundledRoot))
-                return bundledRoot;
+            return Path.Combine(GetBundledRuntimeRoot(), "fusion_model");
+        }
 
-            return Path.GetFullPath(Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "..",
-                "..",
-                "..",
-                "..",
-                "python_env",
-                "runtime",
-                "fusion_model"));
+        private static string GetBundledRuntimeRoot()
+        {
+            // Prefer a portable app's own runtime; also support development
+            // builds without copying the multi-GB runtime on every build.
+            for (DirectoryInfo? dir = new(AppDomain.CurrentDomain.BaseDirectory);
+                 dir != null; dir = dir.Parent)
+            {
+                string candidate = Path.Combine(dir.FullName, "python_env", "runtime");
+                if (File.Exists(Path.Combine(candidate, "python", "python.exe")) &&
+                    File.Exists(Path.Combine(candidate, "fusion_model", "test.py")))
+                    return candidate;
+            }
+
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python_env", "runtime");
         }
 
         public static async Task RunInferenceAsync(
@@ -120,8 +170,8 @@ namespace GeoVision.Dialogs
             startInfo.ArgumentList.Add(outputFullPath);
             startInfo.ArgumentList.Add("--float_scale");
             startInfo.ArgumentList.Add(
-                (request.FloatScale ?? DefaultFloatScale).ToString(CultureInfo.InvariantCulture));
-            if (!request.FloatScale.HasValue)
+                (request.FloatScale ?? GetDefaultScale(request.Backend)).ToString(CultureInfo.InvariantCulture));
+            if (!request.FloatScale.HasValue && request.Backend != FusionBackend.P15GF2)
                 startInfo.ArgumentList.Add("--auto_float_scale");
             startInfo.ArgumentList.Add("--norm_mode");
             startInfo.ArgumentList.Add("scale");
@@ -129,17 +179,28 @@ namespace GeoVision.Dialogs
             startInfo.ArgumentList.Add("--no_match_pan_to_ms");
             startInfo.ArgumentList.Add("--overlap");
             startInfo.ArgumentList.Add(request.Overlap.ToString(CultureInfo.InvariantCulture));
+            startInfo.ArgumentList.Add("--outer_block_size");
+            startInfo.ArgumentList.Add(OuterBlockSize.ToString(CultureInfo.InvariantCulture));
+            if (IsP15(request.Backend))
+            {
+                startInfo.ArgumentList.Add("--sensor");
+                startInfo.ArgumentList.Add(request.Backend == FusionBackend.P15GF2 ? "GF2" : "GF7");
+                startInfo.ArgumentList.Add("--lms_sampling");
+                startInfo.ArgumentList.Add("registered");
+                startInfo.ArgumentList.Add("--memory_budget_gib");
+                startInfo.ArgumentList.Add("8");
+            }
             if (request.NoCuda) startInfo.ArgumentList.Add("--no_cuda");
             if (request.Fp16) startInfo.ArgumentList.Add("--fp16");
 
             using var process = new Process { StartInfo = startInfo };
-            onProcessCreated?.Invoke(process);
             var output = new ProcessOutputBuffer();
             process.OutputDataReceived += (_, e) => AppendProcessLine(output, e.Data, progress, TryParseInferenceProgress);
             process.ErrorDataReceived += (_, e) => AppendProcessLine(output, e.Data, progress, TryParseInferenceProgress);
 
             if (!process.Start())
                 throw new InvalidOperationException("无法启动 Python 推理进程。");
+            onProcessCreated?.Invoke(process);
 
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -223,6 +284,8 @@ namespace GeoVision.Dialogs
             startInfo.ArgumentList.Add("--no_match_pan_to_ms");
             startInfo.ArgumentList.Add("--overlap");
             startInfo.ArgumentList.Add(first.Overlap.ToString(CultureInfo.InvariantCulture));
+            startInfo.ArgumentList.Add("--outer_block_size");
+            startInfo.ArgumentList.Add(OuterBlockSize.ToString(CultureInfo.InvariantCulture));
             if (first.NoCuda) startInfo.ArgumentList.Add("--no_cuda");
             if (first.Fp16) startInfo.ArgumentList.Add("--fp16");
 
@@ -288,12 +351,12 @@ namespace GeoVision.Dialogs
             try
             {
                 using var process = new Process { StartInfo = startInfo };
-                onProcessCreated?.Invoke(process);
                 process.OutputDataReceived += (_, e) => HandleOutputLine(e.Data);
                 process.ErrorDataReceived += (_, e) => output.AppendLine(e.Data);
 
                 if (!process.Start())
                     throw new InvalidOperationException("无法启动 Python 批量推理进程。");
+                onProcessCreated?.Invoke(process);
 
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
@@ -488,7 +551,27 @@ namespace GeoVision.Dialogs
             {
                 string dir = Path.GetDirectoryName(ms) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
                 string name = Path.GetFileNameWithoutExtension(ms);
-                output = Path.Combine(dir, $"{name}_fused.tif");
+                string suffix = _backend switch
+                {
+                    FusionBackend.P15GF2 => "_p15_gf2_fused.tif",
+                    FusionBackend.P15Control => "_p15_fused.tif",
+                    _ => "_fused.tif"
+                };
+                output = Path.Combine(dir, name + suffix);
+            }
+
+            if (string.Equals(Path.GetFullPath(output), Path.GetFullPath(ms), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFullPath(output), Path.GetFullPath(pan), StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show("输出不能覆盖MS或PAN输入文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+
+            if (!File.Exists(GetScriptPath(_backend)) || !File.Exists(GetModelPath(_backend)))
+            {
+                MessageBox.Show($"融合代码或权重缺失，请检查：\n{GetScriptPath(_backend)}\n{GetModelPath(_backend)}", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
             }
 
             double? floatScale = null;
@@ -507,7 +590,7 @@ namespace GeoVision.Dialogs
                                   out value);
                 if (!parsed || !double.IsFinite(value) || value <= 0)
                 {
-                    MessageBox.Show("float_scale 必须是大于 0 的有效数字；留空则自动估算。", "提示",
+                    MessageBox.Show("float_scale 必须是大于 0 的有效数字。GF2留空使用1023；GF7留空自动估算。", "提示",
                         MessageBoxButton.OK, MessageBoxImage.Warning);
                     return false;
                 }
@@ -519,16 +602,17 @@ namespace GeoVision.Dialogs
 
             request = new FusionRequest(
                 GetPythonExe(),
-                GetScriptPath(),
-                GetModelPath(),
+                GetScriptPath(_backend),
+                GetModelPath(_backend),
                 ms,
                 pan,
                 output,
                 floatScale,
-                32,
+                IsP15(_backend) ? 0 : 32,
                 false,
-                true,
-                LoadAfterFusionBox.IsChecked == true);
+                !IsP15(_backend),
+                LoadAfterFusionBox.IsChecked == true,
+                _backend);
 
             return ConfirmOutputDiskSpace(request);
         }
@@ -745,6 +829,8 @@ namespace GeoVision.Dialogs
         private sealed record BatchProcessEvent(string Event, int Index, string? Message);
     }
 
+    public enum FusionBackend { Original, P15Control, P15GF2 }
+
     public sealed record FusionRequest(
         string PythonPath,
         string ScriptPath,
@@ -756,7 +842,8 @@ namespace GeoVision.Dialogs
         int Overlap,
         bool NoCuda,
         bool Fp16,
-        bool LoadAfterFusion);
+        bool LoadAfterFusion,
+        FusionBackend Backend = FusionBackend.Original);
 
     public sealed record BatchFusionProgress(
         int TaskIndex,

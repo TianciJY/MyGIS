@@ -7,6 +7,10 @@ namespace GeoVision.Models
         [JsonPropertyName("version")]
         public int Version { get; set; } = 1;
 
+        [JsonPropertyName("mapCrs")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? MapCrs { get; set; }
+
         [JsonPropertyName("layers")]
         public List<LayerEntry> Layers { get; set; } = new();
     }
@@ -15,6 +19,11 @@ namespace GeoVision.Models
     {
         [JsonPropertyName("filePath")]
         public string FilePath { get; set; } = string.Empty;
+
+        // v3: filePath is the original dataset. Only display projections have a target.
+        [JsonPropertyName("displayCrs")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? DisplayCrs { get; set; }
 
         [JsonPropertyName("name")]
         public string Name { get; set; } = string.Empty;

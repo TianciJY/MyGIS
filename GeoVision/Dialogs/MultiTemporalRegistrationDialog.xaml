@@ -88,20 +88,27 @@
                     <DockPanel Background="#E2E8F0" LastChildFill="True">
                         <TextBlock Text="待配准影像" FontWeight="SemiBold" Foreground="#1E293B" Margin="8,5"/>
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" Margin="0,5,8,5">
-                            <TextBlock Text="缩放" Margin="12,0,5,0" VerticalAlignment="Center"/>
-                            <Slider x:Name="MovingZoomSlider" Width="130" Minimum="0.25" Maximum="6"
-                                    Value="0.6" TickFrequency="0.25" ValueChanged="OnMovingZoomChanged"/>
+                            <Button Content="全图" Click="OnMovingFit" Padding="5,1" MinHeight="24"/>
+                            <Button Content="1:1" Click="OnMovingNative" Padding="5,1" MinHeight="24" Margin="4,0" ToolTip="一个原始像元对应一个界面逻辑像素"/>
+                            <Slider x:Name="MovingZoomSlider" Width="95" Minimum="-12" Maximum="3"
+                                    Value="-6" TickFrequency="1" ValueChanged="OnMovingZoomChanged" ToolTip="滚轮缩放；左键或中键拖动；采集模式下单击选点"/>
+                            <TextBlock x:Name="MovingDetailStatus" Text="未加载" Margin="6,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </DockPanel>
                     <ScrollViewer x:Name="MovingScroll" Grid.Row="1" HorizontalScrollBarVisibility="Auto"
-                                  VerticalScrollBarVisibility="Auto" Background="#111827">
+                                  VerticalScrollBarVisibility="Auto" Background="#111827"
+                                  PreviewMouseWheel="OnViewportWheel" PreviewMouseDown="OnViewportMouseDown"
+                                  PreviewMouseMove="OnViewportMouseMove" PreviewMouseUp="OnViewportMouseUp"
+                                  LostMouseCapture="OnViewportLostMouseCapture">
                         <Grid x:Name="MovingSurface" HorizontalAlignment="Left" VerticalAlignment="Top">
                             <Grid.LayoutTransform>
                                 <ScaleTransform x:Name="MovingScale" ScaleX="0.6" ScaleY="0.6"/>
                             </Grid.LayoutTransform>
                             <Image x:Name="MovingImage" Stretch="Fill" SnapsToDevicePixels="True"/>
-                            <Canvas x:Name="MovingOverlay" Background="Transparent"
-                                    MouseLeftButtonDown="OnMovingImageClick"/>
+                            <Canvas ClipToBounds="True" IsHitTestVisible="False">
+                                <Image x:Name="MovingDetailImage" Stretch="Fill" IsHitTestVisible="False"/>
+                            </Canvas>
+                            <Canvas x:Name="MovingOverlay" Background="Transparent"/>
                         </Grid>
                     </ScrollViewer>
                 </Grid>
@@ -116,20 +123,27 @@
                     <DockPanel Background="#E2E8F0" LastChildFill="True">
                         <TextBlock Text="基准影像" FontWeight="SemiBold" Foreground="#1E293B" Margin="8,5"/>
                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" Margin="0,5,8,5">
-                            <TextBlock Text="缩放" Margin="12,0,5,0" VerticalAlignment="Center"/>
-                            <Slider x:Name="ReferenceZoomSlider" Width="130" Minimum="0.25" Maximum="6"
-                                    Value="0.6" TickFrequency="0.25" ValueChanged="OnReferenceZoomChanged"/>
+                            <Button Content="全图" Click="OnReferenceFit" Padding="5,1" MinHeight="24"/>
+                            <Button Content="1:1" Click="OnReferenceNative" Padding="5,1" MinHeight="24" Margin="4,0" ToolTip="一个原始像元对应一个界面逻辑像素"/>
+                            <Slider x:Name="ReferenceZoomSlider" Width="95" Minimum="-12" Maximum="3"
+                                    Value="-6" TickFrequency="1" ValueChanged="OnReferenceZoomChanged" ToolTip="滚轮缩放；左键或中键拖动；采集模式下单击选点"/>
+                            <TextBlock x:Name="ReferenceDetailStatus" Text="未加载" Margin="6,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </DockPanel>
                     <ScrollViewer x:Name="ReferenceScroll" Grid.Row="1" HorizontalScrollBarVisibility="Auto"
-                                  VerticalScrollBarVisibility="Auto" Background="#111827">
+                                  VerticalScrollBarVisibility="Auto" Background="#111827"
+                                  PreviewMouseWheel="OnViewportWheel" PreviewMouseDown="OnViewportMouseDown"
+                                  PreviewMouseMove="OnViewportMouseMove" PreviewMouseUp="OnViewportMouseUp"
+                                  LostMouseCapture="OnViewportLostMouseCapture">
                         <Grid x:Name="ReferenceSurface" HorizontalAlignment="Left" VerticalAlignment="Top">
                             <Grid.LayoutTransform>
                                 <ScaleTransform x:Name="ReferenceScale" ScaleX="0.6" ScaleY="0.6"/>
                             </Grid.LayoutTransform>
                             <Image x:Name="ReferenceImage" Stretch="Fill" SnapsToDevicePixels="True"/>
-                            <Canvas x:Name="ReferenceOverlay" Background="Transparent"
-                                    MouseLeftButtonDown="OnReferenceImageClick"/>
+                            <Canvas ClipToBounds="True" IsHitTestVisible="False">
+                                <Image x:Name="ReferenceDetailImage" Stretch="Fill" IsHitTestVisible="False"/>
+                            </Canvas>
+                            <Canvas x:Name="ReferenceOverlay" Background="Transparent"/>
                         </Grid>
                     </ScrollViewer>
                 </Grid>
@@ -230,7 +244,7 @@
             <Button Grid.Column="2" Content="浏览…" Margin="7,0,0,0" Click="OnBrowseOutput"/>
             <CheckBox x:Name="LoadResultBox" Grid.Column="3" Content="完成后加载结果" IsChecked="True"
                       VerticalAlignment="Center" Margin="15,0"/>
-            <Button Grid.Column="4" Content="开始配准" Width="100" Click="OnRun"
+            <Button x:Name="RunButton" Grid.Column="4" Content="开始配准" Width="100" Click="OnRun"
                     Background="#2563EB" Foreground="White" BorderBrush="#2563EB"/>
             <Button Grid.Column="5" Content="取消" Width="72" Margin="8,0,0,0" Click="OnCancel"/>
         </Grid>

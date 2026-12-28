@@ -1,9 +1,10 @@
 <Window x:Class="GeoVision.Dialogs.RegistrationDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="影像配准" MinWidth="440" MinHeight="420" Width="520" Height="480"
+        Title="影像配准" MinWidth="650" MinHeight="680" Width="760" Height="820"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
         Background="#F8FAFC">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
     <Grid Margin="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -75,10 +76,24 @@
             </ComboBox>
         </Grid>
 
-        <Border Grid.Row="5" Background="#EEF2F7" BorderBrush="#CBD5E1" BorderThickness="1" Padding="10" CornerRadius="4" Margin="0,0,0,8">
-            <TextBlock Text="输出会裁剪到 MS/PAN 的共同覆盖区：MS 重采样到 PAN 网格，PAN 同步裁剪，二者宽高、坐标系和 transform 完全一致。双方无坐标系时，严格整数倍产品使用快速像素网格配准，其余有效 RPC/RPB 产品使用通用 RPC 正射配准。"
-                       Foreground="#475569" TextWrapping="Wrap"/>
-        </Border>
+        <StackPanel Grid.Row="5" Margin="0,0,0,8">
+            <TextBlock Text="配准方式" Foreground="#334155"/>
+            <ComboBox x:Name="ModeBox" SelectedIndex="0" Height="30" Margin="0,4,0,8" SelectionChanged="OnModeChanged">
+                <ComboBoxItem Content="自动（原始 RPC 影像正射；地图影像按 PAN 网格对齐）" Tag="auto"/>
+                <ComboBoxItem Content="RPC 正射到共同地图网格（用于融合及地图叠加）" Tag="rpc_ortho"/>
+                <ComboBoxItem Content="仅像素对齐（需严格 RPC 比例；输出无地图坐标系）" Tag="pixel_grid"/>
+            </ComboBox>
+            <TextBlock Text="RPC 目标坐标系（留空：根据 PAN 位置自动选择 WGS84 / UTM）" Foreground="#475569"/>
+            <TextBox x:Name="RpcTargetBox" Height="28" Margin="0,4,0,8" ToolTip="例如 EPSG:32650；仅 RPC 正射使用"/>
+            <Grid Margin="0,0,0,8">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="76"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="DemBox" Height="28" ToolTip="可选 DEM：需覆盖场景，确认高程单位及垂直基准；不填则使用参考高程"/>
+                <Button Grid.Column="1" Content="DEM…" Margin="8,0,0,0" Click="OnBrowseDem"/>
+            </Grid>
+            <Border Background="#EEF2F7" BorderBrush="#CBD5E1" BorderThickness="1" Padding="10" CornerRadius="4">
+                <TextBlock x:Name="ModeHint" Text="原始 L1A TIFF＋RPB 不需要先定义投影。RPC 模式会把双方正射到同一个 PAN 分辨率地图网格，只保留共同覆盖区。无 DEM 时使用 RPC 参考高程，山地定位仍可能有误差；输出网格一致不等于已消除所有残余错位。" Foreground="#475569" TextWrapping="Wrap"/>
+            </Border>
+        </StackPanel>
 
         <Grid Grid.Row="6" Margin="0,4,0,0">
             <Grid.ColumnDefinitions>
@@ -102,8 +117,8 @@
                 <TextBlock x:Name="ValPanInfo" FontSize="11" Foreground="#475569" Margin="0,2,0,2"/>
                 <Separator Margin="0,4,0,4" Background="#E2E8F0"/>
                 <TextBlock x:Name="ValBandCheck" FontSize="11" Margin="0,2,0,2"/>
-                <TextBlock x:Name="ValCrsCheck" FontSize="11" Margin="0,2,0,2"/>
-                <TextBlock x:Name="ValOverlapCheck" FontSize="11" Margin="0,2,0,2"/>
+                <TextBlock x:Name="ValCrsCheck" FontSize="11" Margin="0,2,0,2" TextWrapping="Wrap"/>
+                <TextBlock x:Name="ValOverlapCheck" FontSize="11" Margin="0,2,0,2" TextWrapping="Wrap"/>
             </StackPanel>
         </Border>
 
@@ -131,4 +146,5 @@
                     Background="#E5E7EB" Foreground="#334155" BorderThickness="0" Cursor="Hand"/>
         </StackPanel>
     </Grid>
+    </ScrollViewer>
 </Window>

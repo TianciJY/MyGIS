@@ -239,6 +239,9 @@
                     <MenuItem Header="分析" Style="{StaticResource TopMenuItem}">
                         <MenuItem Header="波段计算器" Click="OnBandCalculator"/>
                         <MenuItem Header="影像裁剪" Click="OnRasterClip"/>
+                        <Separator/>
+                        <MenuItem Header="遥感影像问答（RS-OPSD）…" Click="OnAiQuestion"/>
+                        <MenuItem Header="按文字分割地物（GRASP）…" Click="OnAiSegment"/>
                     </MenuItem>
                     <MenuItem Header="工具" Style="{StaticResource TopMenuItem}">
                         <MenuItem Header="坐标系统">
@@ -252,6 +255,8 @@
                         <MenuItem Header="批量影像配准" Click="OnBatchRegistration"/>
                         <Separator/>
                         <MenuItem Header="影像融合" Click="OnImageFusion"/>
+                        <MenuItem Header="P15影像融合" Click="OnP15ImageFusion"
+                                  ToolTip="P15-Control：上采样MS＋PAN，保留原始256特征分块；4K外层流式处理"/>
                         <MenuItem Header="批量影像融合" Click="OnBatchImageFusion"/>
                         <Separator/>
                         <MenuItem Header="影像拼接（匀色消缝）…" Click="OnRasterMosaic"/>
@@ -458,12 +463,57 @@
                     </StackPanel>
                     <TextBlock Grid.Row="1" Style="{StaticResource ToolGroupLabel}" Text="影像对比"/>
                 </Grid>
+
+                <Border Style="{StaticResource ToolSep}"/>
+
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="48"/>
+                        <RowDefinition Height="14"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="AiQuestionBtn" Style="{StaticResource ToolButton}"
+                                AutomationProperties.Name="影像问答（RS-OPSD）"
+                                ToolTip="遥感影像问答（RS-OPSD）：对影像提问，获取文字回答" Click="OnAiQuestion">
+                            <StackPanel>
+                                <Canvas Width="24" Height="24" HorizontalAlignment="Center">
+                                    <Path Stroke="#2F4058" StrokeThickness="1.6" StrokeLineJoin="Round" Fill="#E8F2F6"
+                                          Data="M4,4 H20 V16 H11 L6,20 V16 H4 Z"/>
+                                    <Path Stroke="#1677A8" StrokeThickness="1.6" StrokeStartLineCap="Round"
+                                          StrokeEndLineCap="Round" Data="M8,8 H16 M8,12 H13"/>
+                                </Canvas>
+                                <TextBlock Style="{StaticResource ToolLabel}" Text="影像问答"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="AiSegmentBtn" Style="{StaticResource ToolButton}"
+                                AutomationProperties.Name="地物分割（GRASP）"
+                                ToolTip="按文字分割地物（GRASP）：描述目标，生成分割对照图" Click="OnAiSegment">
+                            <StackPanel>
+                                <Canvas Width="24" Height="24" HorizontalAlignment="Center">
+                                    <Path Stroke="#2F4058" StrokeThickness="1.6" StrokeStartLineCap="Round"
+                                          StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Data="M4,8 V4 H8 M16,4 H20 V8 M20,16 V20 H16 M8,20 H4 V16"/>
+                                    <Path Stroke="#1677A8" StrokeThickness="1.4" StrokeLineJoin="Round" Fill="#B9DCE8"
+                                          Data="M7,12 L10,7 L16,8 L17,14 L12,17 L7,15 Z"/>
+                                </Canvas>
+                                <TextBlock Style="{StaticResource ToolLabel}" Text="地物分割"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <TextBlock Grid.Row="1" Style="{StaticResource ToolGroupLabel}" Text="遥感 AI"/>
+                </Grid>
             </StackPanel>
         </Border>
 
-        <Grid Grid.Row="2" Margin="8,8,8,7">
+        <Grid x:Name="WorkspaceDock" Grid.Row="2" Margin="8,8,8,7" SizeChanged="OnWorkspaceDockResized">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="292" MinWidth="240"/>
+                <ColumnDefinition Width="*" MinWidth="607"/>
+                <ColumnDefinition x:Name="AiGripColumn" Width="0"/>
+                <ColumnDefinition x:Name="AiDockColumn" Width="0"/>
+            </Grid.ColumnDefinitions>
+        <Grid Grid.Column="0" x:Name="MapWorkspace" SizeChanged="OnMapWorkspaceResized">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="LayerColumn" Width="292" MinWidth="240"/>
                 <ColumnDefinition Width="7"/>
                 <ColumnDefinition Width="*" MinWidth="360"/>
             </Grid.ColumnDefinitions>
@@ -764,8 +814,13 @@
                     </Border>
 
                     <Grid Grid.Row="1" Background="#DDE4E8" Margin="0">
-                    <mapsui:MapControl x:Name="MapControl"/>
                     <controls:GpuRasterMapControl x:Name="GpuRasterMap"/>
+                    <mapsui:MapControl x:Name="MapControl" Background="Transparent"/>
+                    <Canvas x:Name="AiScopeCanvas" Panel.ZIndex="8" IsHitTestVisible="False" ClipToBounds="True"
+                            SizeChanged="OnAiScopeCanvasSizeChanged">
+                        <Polygon x:Name="AiScopeOutline" Visibility="Collapsed" Stroke="#1A87BA" StrokeThickness="3"
+                                 StrokeDashArray="5,3" Fill="Transparent" StrokeLineJoin="Round"/>
+                    </Canvas>
                     <Border Panel.ZIndex="4" Background="#F8FAFB">
                         <Border.Style>
                             <Style TargetType="Border">
@@ -839,6 +894,28 @@
                                     Foreground="#334155" BorderThickness="0" Cursor="Hand"/>
                         </StackPanel>
                     </Canvas>
+                    <Canvas x:Name="PolygonClipCanvas" Panel.ZIndex="12" Visibility="Collapsed"
+                            Background="Transparent" ClipToBounds="True" Cursor="Cross"
+                            PreviewMouseDown="OnPolygonMouseDown" PreviewMouseMove="OnPolygonMouseMove"
+                            PreviewMouseUp="OnPolygonMouseUp" PreviewMouseWheel="OnPolygonMouseWheel"
+                            SizeChanged="OnPolygonCanvasSizeChanged" LostMouseCapture="OnPolygonLostCapture">
+                        <Polygon x:Name="PolygonClipShape" Fill="#302563EB" Stroke="#2563EB" StrokeThickness="2" IsHitTestVisible="False"/>
+                        <Polyline x:Name="PolygonClipLine" Stroke="#2563EB" StrokeThickness="2" StrokeDashArray="4,2" IsHitTestVisible="False"/>
+                        <Canvas x:Name="PolygonClipVertices"/>
+                        <Border x:Name="PolygonClipActions" Canvas.Left="12" Canvas.Top="12" Background="#F5FFFFFF" BorderBrush="#94A3B8"
+                                BorderThickness="1" CornerRadius="4" Padding="10" MaxWidth="560">
+                            <StackPanel>
+                                <TextBlock x:Name="PolygonClipStatus" TextWrapping="Wrap" Foreground="#1E3A8A" Margin="0,0,0,8"/>
+                                <WrapPanel>
+                                    <Button Content="闭合边界" Click="OnPolygonFinish" Padding="10,5"/>
+                                    <Button Content="撤销上一点" Click="OnPolygonUndo" Padding="10,5" Margin="6,0,0,0"/>
+                                    <Button x:Name="PolygonConfirmButton" Content="确认裁剪" Click="OnPolygonConfirm" Padding="10,5" Margin="6,0,0,0"
+                                            Background="#2563EB" Foreground="White" IsEnabled="False"/>
+                                    <Button Content="取消" Click="OnPolygonCancel" Padding="10,5" Margin="6,0,0,0"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                    </Canvas>
                     <Canvas x:Name="SwipeOverlayCanvas" Visibility="Collapsed"
                             ClipToBounds="True" SizeChanged="OnSwipeOverlaySizeChanged">
                         <Border x:Name="SwipeLeftLabel" Canvas.Left="12" Canvas.Top="12"
@@ -884,24 +961,43 @@
                     <Border x:Name="ProgressPanel" Panel.ZIndex="20"
                             HorizontalAlignment="Right" VerticalAlignment="Bottom"
                             Background="#F8FAFC" BorderBrush="#9FB2BF" BorderThickness="1"
-                            CornerRadius="3" Padding="12,9" Margin="0,0,14,12"
-                            Visibility="Collapsed" MinWidth="250">
+                            CornerRadius="4" Padding="12,10" Margin="0,0,14,12"
+                            Visibility="Collapsed" Width="340">
                         <StackPanel>
-                            <Grid Margin="0,0,0,6">
-                                <TextBlock x:Name="ProgressLabel" Text="处理中..." FontSize="12"
-                                           Foreground="{StaticResource TextMain}" Width="220"
-                                           TextTrimming="CharacterEllipsis"/>
-                                <Button x:Name="CancelTaskButton" Content="取消" Width="42" Height="22"
-                                        HorizontalAlignment="Right" Click="OnCancelTaskClick"
-                                        IsEnabled="False" Background="#FEE2E2" Foreground="#B91C1C"
+                            <TextBlock x:Name="ProgressLabel" Text="处理中..." FontSize="12"
+                                       Foreground="{StaticResource TextMain}"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                                       TextTrimming="CharacterEllipsis" Margin="0,0,0,9"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <ProgressBar x:Name="ProgressBar" Grid.Column="0" Height="7"
+                                             VerticalAlignment="Center"
+                                             IsIndeterminate="False" Minimum="0" Maximum="100"/>
+                                <Button x:Name="CancelTaskButton" Grid.Column="1" Content="取消"
+                                        Width="82" Height="30" MinHeight="30" Padding="8,3"
+                                        Margin="12,0,0,0" FontSize="12"
+                                        HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                        Click="OnCancelTaskClick"
+                                        Visibility="Collapsed" IsEnabled="False"
+                                        Background="#FEE2E2" Foreground="#B91C1C"
                                         BorderThickness="0" Cursor="Hand"/>
                             </Grid>
-                            <ProgressBar x:Name="ProgressBar" Height="6" Width="220"
-                                         IsIndeterminate="False" Minimum="0" Maximum="100"/>
                         </StackPanel>
                     </Border>
                     </Grid>
                 </Grid>
+            </Border>
+        </Grid>
+
+            <GridSplitter x:Name="AiDockGrip" Grid.Column="1" Background="Transparent" Visibility="Collapsed"
+                          HorizontalAlignment="Stretch" VerticalAlignment="Stretch" ResizeDirection="Columns"
+                          ResizeBehavior="PreviousAndNext" ShowsPreview="True" ToolTip="拖动调整 AI 面板宽度"/>
+            <Border x:Name="AiDock" Grid.Column="2" Visibility="Collapsed" Background="#F6F8FA"
+                    BorderBrush="{StaticResource BorderSoft}" BorderThickness="1" CornerRadius="3" ClipToBounds="True">
+                <ContentControl x:Name="AiHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
             </Border>
         </Grid>
 

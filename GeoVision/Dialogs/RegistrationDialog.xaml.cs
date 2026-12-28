@@ -10,6 +10,7 @@ using Microsoft.Win32;
 using GeoVision.Services;
 using OSGeo.GDAL;
 using OSGeo.OSR;
+using GeoVision.Helpers;
 
 namespace GeoVision.Dialogs
 {
@@ -125,7 +126,7 @@ namespace GeoVision.Dialogs
             return true;
         }
 
-        internal static bool ValidateRegistrationInputs(string ms, string pan, bool showMessages)
+        internal static bool ValidateRegistrationInputs(string ms, string pan, bool showMessages, string mode = "auto")
         {
             try
             {
@@ -150,6 +151,13 @@ namespace GeoVision.Dialogs
 
                 string crsMs = ReadCrs(msDs);
                 string crsPan = ReadCrs(panDs);
+                RasterGeoreferenceGuard.ValidateRegistration(msDs);
+                RasterGeoreferenceGuard.ValidateRegistration(panDs);
+                if (mode == "rpc_ortho" && (!HasRpcMetadata(msDs) || !HasRpcMetadata(panDs) ||
+                    !string.IsNullOrWhiteSpace(crsMs) || !string.IsNullOrWhiteSpace(crsPan)))
+                    throw new InvalidDataException("RPC 正射请使用双方未定义投影的原始 TIFF＋RPB，不能选择已配准的副本。");
+                if (mode == "pixel_grid" && !TryGetRpcPixelGridRatio(msDs, panDs, out _))
+                    throw new InvalidDataException("仅像素对齐要求原始 RPC 产品，尺寸需满足同一整数倍关系；运行时还会检查 RPC 系数。");
                 if (string.IsNullOrWhiteSpace(crsMs) || string.IsNullOrWhiteSpace(crsPan))
                 {
                     if (string.IsNullOrWhiteSpace(crsMs) &&
@@ -184,6 +192,7 @@ namespace GeoVision.Dialogs
 
         private void RunValidation()
         {
+            if (ValidationPanel == null) return;
             string ms = MsBox.Text.Trim();
             string pan = PanBox.Text.Trim();
 
@@ -216,6 +225,8 @@ namespace GeoVision.Dialogs
 
                 string crsMs = ReadCrs(msDs);
                 string crsPan = ReadCrs(panDs);
+                RasterGeoreferenceGuard.ValidateRegistration(msDs);
+                RasterGeoreferenceGuard.ValidateRegistration(panDs);
 
                 int wMs = msDs.RasterXSize, hMs = msDs.RasterYSize, bandsMs = msDs.RasterCount;
                 int wPan = panDs.RasterXSize, hPan = panDs.RasterYSize, bandsPan = panDs.RasterCount;
@@ -243,10 +254,14 @@ namespace GeoVision.Dialogs
                 bool msHasCrs = !string.IsNullOrWhiteSpace(crsMs);
                 bool panHasCrs = !string.IsNullOrWhiteSpace(crsPan);
                 int rpcPixelRatio = 0;
-                bool rpcPixelGridReady = !msHasCrs && !panHasCrs &&
+                bool rpcPixelGridReady = SelectedMode == "pixel_grid" && !msHasCrs && !panHasCrs &&
                                          TryGetRpcPixelGridRatio(msDs, panDs, out rpcPixelRatio);
-                bool generalRpcReady = !msHasCrs && !panHasCrs && !rpcPixelGridReady &&
+                bool generalRpcReady = SelectedMode != "pixel_grid" && !msHasCrs && !panHasCrs &&
                                        HasRpcMetadata(msDs) && HasRpcMetadata(panDs);
+                if (SelectedMode == "rpc_ortho" && !generalRpcReady)
+                    throw new InvalidDataException("请使用带有效 RPB 的原始 TIFF（不能先定义投影）。");
+                if (SelectedMode == "pixel_grid" && !rpcPixelGridReady)
+                    throw new InvalidDataException("此输入不满足仅像素对齐条件，请使用自动或 RPC 正射模式。");
                 if (rpcPixelGridReady)
                 {
                     ValCrsCheck.Text = $"✓ 缺少坐标系，但检测到双方 RPC/RPB 和严格 {rpcPixelRatio}× 像素网格";
@@ -272,7 +287,7 @@ namespace GeoVision.Dialogs
                 // Overlap check
                 if (rpcPixelGridReady)
                 {
-                    ValOverlapCheck.Text = $"✓ 将按 RPC 一致的 {rpcPixelRatio}× 像素关系把 MS 重采样到 PAN 网格；运行时会继续校验 RPC 系数";
+                    ValOverlapCheck.Text = $"仅按 {rpcPixelRatio}× 像素关系对齐，不输出地图坐标系；不能直接与 KML 叠加。运行时会继续校验 RPC 系数。";
                     ValOverlapCheck.Foreground = System.Windows.Media.Brushes.Green;
                 }
                 else if (generalRpcReady)
@@ -316,15 +331,17 @@ namespace GeoVision.Dialogs
 
         internal static string GetPythonExe()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string exe = Path.Combine(baseDir, "python_env", "runtime", "python", "python.exe");
-            return File.Exists(exe) ? exe : "python";
+            return RasterReprojectionService.GetPythonPath();
         }
 
         internal static string GetScriptPath()
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            return Path.Combine(baseDir, "python_env", "runtime", "register.py");
+            for (DirectoryInfo? directory = new(AppDomain.CurrentDomain.BaseDirectory); directory != null; directory = directory.Parent)
+            {
+                string script = Path.Combine(directory.FullName, "python_env", "runtime", "register.py");
+                if (File.Exists(script)) return script;
+            }
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "python_env", "runtime", "register.py");
         }
 
         internal static long EstimateRecommendedOutputBytes(RegistrationRequest request)
@@ -344,8 +361,7 @@ namespace GeoVision.Dialogs
                 string.IsNullOrWhiteSpace(ReadCrs(msDs)) &&
                 string.IsNullOrWhiteSpace(ReadCrs(panDs)) &&
                 HasRpcMetadata(msDs) &&
-                HasRpcMetadata(panDs) &&
-                !TryGetRpcPixelGridRatio(msDs, panDs, out _);
+                HasRpcMetadata(panDs) && request.Mode != "pixel_grid";
 
             // 通用 RPC 正射会先生成北向上的外包矩形，面积通常大于原始 PAN。
             // 其余路径的共同覆盖区不会明显超过 PAN 网格，仅保留少量 TIFF/块边界余量。
@@ -425,6 +441,8 @@ namespace GeoVision.Dialogs
             Action<Process>? onProcessCreated = null,
             IProgress<int>? progress = null)
         {
+            if (!ValidateRegistrationInputs(request.MsPath, request.PanPath, false, request.Mode))
+                throw new InvalidDataException("配准输入缺少可信地理定位；请换回原始 TIFF＋RPB，或使用已正确正射的影像。");
             Directory.CreateDirectory(Path.GetDirectoryName(request.OutMsPath)!);
             EnsureOutputDiskSpace(request);
 
@@ -441,7 +459,14 @@ namespace GeoVision.Dialogs
                 StandardErrorEncoding = Encoding.UTF8
             };
 
+            startInfo.ArgumentList.Add("-X"); startInfo.ArgumentList.Add("utf8");
             startInfo.ArgumentList.Add(request.ScriptPath);
+            startInfo.ArgumentList.Add("--registration_mode"); startInfo.ArgumentList.Add(request.Mode);
+            startInfo.ArgumentList.Add("--cache_mb"); startInfo.ArgumentList.Add("256");
+            if (!string.IsNullOrWhiteSpace(request.TargetCrs))
+            { startInfo.ArgumentList.Add("--target_crs"); startInfo.ArgumentList.Add(request.TargetCrs); }
+            if (!string.IsNullOrWhiteSpace(request.DemPath))
+            { startInfo.ArgumentList.Add("--rpc_dem"); startInfo.ArgumentList.Add(request.DemPath); }
             startInfo.ArgumentList.Add("--ms_path");
             startInfo.ArgumentList.Add(request.MsPath);
             startInfo.ArgumentList.Add("--pan_path");
@@ -456,13 +481,13 @@ namespace GeoVision.Dialogs
                 startInfo.ArgumentList.Add("--keep_black_border");
 
             using var process = new Process { StartInfo = startInfo };
-            onProcessCreated?.Invoke(process);
             var output = new ProcessOutputBuffer();
             process.OutputDataReceived += (_, e) => AppendProcessLine(output, e.Data, progress);
             process.ErrorDataReceived += (_, e) => AppendProcessLine(output, e.Data, progress);
 
             if (!process.Start())
                 throw new InvalidOperationException("无法启动 Python 配准进程。");
+            onProcessCreated?.Invoke(process);
 
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -705,14 +730,33 @@ namespace GeoVision.Dialogs
                 }
             }
 
-            if (!ValidateRegistrationInputs(ms, pan, showMessages: true))
+            if (!ValidateRegistrationInputs(ms, pan, showMessages: true, SelectedMode))
                 return false;
+            bool usesRpc;
+            using (var msDataset = Gdal.Open(ms, Access.GA_ReadOnly))
+            using (var panDataset = Gdal.Open(pan, Access.GA_ReadOnly))
+                usesRpc = SelectedMode != "pixel_grid" && string.IsNullOrWhiteSpace(ReadCrs(msDataset)) &&
+                    string.IsNullOrWhiteSpace(ReadCrs(panDataset)) && HasRpcMetadata(msDataset) && HasRpcMetadata(panDataset);
+            string? target = string.IsNullOrWhiteSpace(RpcTargetBox.Text) ? null : SpatialReferenceHelper.NormalizeInput(RpcTargetBox.Text);
+            string? dem = string.IsNullOrWhiteSpace(DemBox.Text) ? null : DemBox.Text.Trim();
+            if (SelectedMode == "pixel_grid" && (target != null || dem != null))
+            { MessageBox.Show(this, "仅像素对齐不使用目标坐标系或 DEM，请清空这些选项。", "配准方式"); return false; }
+            if (target != null && (!SpatialReferenceHelper.TryParse(target, out var details, out _) ||
+                details?.Type is not ("地理坐标系" or "投影坐标系")))
+            { MessageBox.Show(this, "RPC 目标坐标系无效。", "配准方式"); return false; }
+            if (dem != null && !File.Exists(dem))
+            { MessageBox.Show(this, "DEM 文件不存在。", "配准方式"); return false; }
+            if (!usesRpc && (target != null || dem != null))
+            { MessageBox.Show(this, "地图网格配准使用 PAN 坐标系；RPC 目标坐标系和 DEM 仅适用于原始 RPC 数据，请清空这些选项。", "配准方式"); return false; }
+            if (usesRpc && dem == null && MessageBox.Show(this,
+                "未选择 DEM，将使用双方 RPC 的参考高程建立共同地图网格。\n\n这能避免把像素坐标误当成 UTM，但山区仍可能有地形位移，不能保证测量级精度。是否继续？",
+                "RPC 高程提示", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return false;
 
             string resample = "bilinear";
             if (ResampleBox.SelectedItem is System.Windows.Controls.ComboBoxItem item && item.Tag != null)
                 resample = item.Tag.ToString()!;
 
-            string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N")[..6];
             string msOut = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(ms)}_aligned_ms_{ts}.tif");
             string panOut = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(pan)}_aligned_pan_{ts}.tif");
 
@@ -725,13 +769,21 @@ namespace GeoVision.Dialogs
                 panOut,
                 resample,
                 LoadAfterRegistrationBox.IsChecked == true,
-                KeepBlackBorderBox.IsChecked == true);
+                KeepBlackBorderBox.IsChecked == true, SelectedMode, target, dem);
             return true;
         }
 
         private void OnCancelClick(object sender, RoutedEventArgs e)
         {
             DialogResult = false;
+        }
+
+        private string SelectedMode => (ModeBox?.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag?.ToString() ?? "auto";
+        private void OnModeChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e) => RunValidation();
+        private void OnBrowseDem(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog { Title = "选择覆盖场景的 DEM（确认高程单位和垂直基准）", Filter = "DEM|*.tif;*.tiff;*.img;*.vrt|所有文件|*.*" };
+            if (dialog.ShowDialog(this) == true) DemBox.Text = dialog.FileName;
         }
     }
 
@@ -744,5 +796,8 @@ namespace GeoVision.Dialogs
         string OutPanPath,
         string ResampleMethod,
         bool LoadAfterRegistration,
-        bool KeepBlackBorder);
+        bool KeepBlackBorder,
+        string Mode = "auto",
+        string? TargetCrs = null,
+        string? DemPath = null);
 }

@@ -21,14 +21,18 @@ namespace GeoVision.Services
 
         public static Task<ILayer?> LoadAsync(
             string filePath,
-            IProgress<(int percent, string label)>? progress = null)
+            IProgress<(int percent, string label)>? progress = null,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
             return ext switch
             {
-                ".geojson" or ".json" => Task.FromResult<ILayer?>(LoadWithSimpleProgress(filePath, progress, LoadGeoJson)),
+                ".geojson" or ".json" => Task.FromResult<ILayer?>(LoadWithSimpleProgress(filePath, progress,
+                    path => LoadGeoJson(path, cancellationToken))),
                 ".shp" => Task.FromResult<ILayer?>(LoadWithSimpleProgress(filePath, progress, LoadShapefile)),
-                ".tif" or ".tiff" => Task.FromResult(LoadGeoTiffGdal(filePath, progress)),
+                ".kml" => Task.FromResult<ILayer?>(LoadKml(filePath, progress, cancellationToken)),
+                ".tif" or ".tiff" or ".vrt" => Task.FromResult(LoadGeoTiffGdal(filePath, progress, cancellationToken)),
                 _ => Task.FromResult<ILayer?>(null)
             };
         }
@@ -48,23 +52,32 @@ namespace GeoVision.Services
         public static bool IsSupported(string filePath)
         {
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
-            return ext is ".geojson" or ".json" or ".shp" or ".tif" or ".tiff";
+            return ext is ".geojson" or ".json" or ".shp" or ".kml" or ".tif" or ".tiff" or ".vrt";
         }
 
         public static string GetFilter()
-            => "GIS Data|*.shp;*.geojson;*.json;*.tif;*.tiff|Shapefile|*.shp|GeoJSON|*.geojson;*.json|GeoTIFF|*.tif;*.tiff|All Files|*.*";
+            => "GIS Data|*.shp;*.geojson;*.json;*.kml;*.tif;*.tiff;*.vrt|KML 矢量|*.kml|Shapefile|*.shp|GeoJSON|*.geojson;*.json|栅格影像|*.tif;*.tiff;*.vrt|All Files|*.*";
 
         // ---- GeoJSON / Shapefile ----
 
-        private static ILayer LoadGeoJson(string filePath)
+        private static ILayer LoadKml(string filePath, IProgress<(int percent, string label)>? progress,
+            CancellationToken token)
         {
-            var json = File.ReadAllText(filePath);
-            var provider = new GeoJsonProvider(json);
+            var provider = KmlReader.Read(filePath, progress, token);
+            return new Layer(Path.GetFileName(filePath))
+            {
+                DataSource = provider, Style = CreateVectorStyle(), Tag = provider.FilePath
+            };
+        }
+
+        private static ILayer LoadGeoJson(string filePath, CancellationToken token)
+        {
+            var provider = VectorJsonReader.Read(filePath, token);
             return new Layer(Path.GetFileName(filePath))
             {
                 DataSource = provider,
                 Style = CreateVectorStyle(),
-                Tag = filePath
+                Tag = provider.FilePath
             };
         }
 
@@ -115,12 +128,14 @@ namespace GeoVision.Services
 
         private static ILayer? LoadGeoTiffGdal(
             string filePath,
-            IProgress<(int percent, string label)>? progress)
+            IProgress<(int percent, string label)>? progress,
+            CancellationToken cancellationToken)
         {
             string fileName = Path.GetFileName(filePath);
             progress?.Report((0, $"正在加载 {fileName}"));
 
-            using var inspectHandle = GdalDatasetManager.Open(filePath, progress);
+            using var inspectHandle = GdalDatasetManager.Open(filePath, progress, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             var inspectDs = inspectHandle.DS;
             if (inspectDs == null) throw new InvalidDataException("GDAL 无法打开文件");
 
@@ -137,14 +152,16 @@ namespace GeoVision.Services
                 _ => throw new InvalidOperationException("Unknown renderer type")
             };
 
-            if (!RasterRenderer.HasFiniteDisplayPixels(inspectDs, sourceBandIndexes))
+            if (!RasterRenderer.HasFiniteDisplayPixels(inspectDs, sourceBandIndexes, cancellationToken))
             {
                 throw new InvalidDataException(
                     $"影像 {fileName} 没有可显示的有效像元。请检查影像是否全为 NoData、NaN 或无穷大值。");
             }
 
             progress?.Report((95, $"正在计算显示参数 {fileName}"));
-            var stretch = RasterRenderer.ComputeDisplayStretchParameters(inspectDs, sourceBandIndexes, rendererType);
+            var stretch = RasterRenderer.ComputeDisplayStretchParameters(
+                inspectDs, sourceBandIndexes, rendererType, cancellationToken: cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
             LastDiagnostic = $"{w}x{h} bands={bands} renderer={rendererType} " +
                              $"ext=[{extent.MinX:F0},{extent.MinY:F0}]-[{extent.MaxX:F0},{extent.MaxY:F0}]";

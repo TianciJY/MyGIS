@@ -1,8 +1,5 @@
-using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using OSGeo.GDAL;
-using GeoVision.Providers;
 
 namespace GeoVision.Dialogs
 {
@@ -92,84 +89,10 @@ namespace GeoVision.Dialogs
         }
 
         public static string ComputeBandMath(string srcPath, string formula, int totalBands, string outName,
-            IProgress<(int percent, string label)>? progress = null)
-        {
-            using var srcDs = Gdal.Open(srcPath, Access.GA_ReadOnly);
-            if (srcDs == null) throw new Exception("无法打开源文件");
-
-            int w = srcDs.RasterXSize, h = srcDs.RasterYSize;
-
-            // Read all bands into memory
-            int totalPixels = w * h;
-            var bands = new float[totalBands][];
-            var ndvs = new double[totalBands];
-            var hasNdvs = new bool[totalBands];
-
-            for (int b = 0; b < totalBands; b++)
-            {
-                bands[b] = new float[totalPixels];
-                srcDs.GetRasterBand(b + 1).ReadRaster(0, 0, w, h, bands[b], w, h, 0, 0);
-                srcDs.GetRasterBand(b + 1).GetNoDataValue(out double ndv, out int hasNdv);
-                ndvs[b] = ndv;
-                hasNdvs[b] = hasNdv != 0;
-            }
-
-            // Build expression evaluator
-            var evaluator = BuildFormulaEvaluator(formula, totalBands);
-            var result = new float[totalPixels];
-            var noDataMask = new bool[totalPixels];
-
-            progress?.Report((0, "波段计算中..."));
-
-            int lastReport = 0;
-            for (int i = 0; i < totalPixels; i++)
-            {
-                int pct = (int)((long)i * 100 / totalPixels);
-                if (pct > lastReport) { lastReport = pct; progress?.Report((pct, $"波段计算中... {pct}%")); }
-
-                // Check NoData
-                bool isNoData = false;
-                for (int b = 0; b < totalBands; b++)
-                {
-                    float v = bands[b][i];
-                    if (float.IsNaN(v) || float.IsInfinity(v) ||
-                        (hasNdvs[b] && Math.Abs(v - ndvs[b]) < 0.0001))
-                    {
-                        isNoData = true;
-                        break;
-                    }
-                }
-                if (isNoData)
-                {
-                    noDataMask[i] = true;
-                    continue;
-                }
-
-                result[i] = evaluator(i, bands);
-            }
-
-            progress?.Report((100, "计算完成"));
-
-            // Write to temp GeoTIFF
-            string outDir = Path.Combine(Path.GetTempPath(), "GeoVision");
-            Directory.CreateDirectory(outDir);
-            string outPath = Path.Combine(outDir, $"{outName}_{DateTime.Now:yyyyMMdd_HHmmss}.tif");
-
-            using var outDs = Gdal.GetDriverByName("GTiff").Create(
-                outPath, w, h, 1, DataType.GDT_Float32, new[] { "COMPRESS=NONE", "TILED=YES" });
-
-            double[] gt = new double[6];
-            srcDs.GetGeoTransform(gt);
-            outDs.SetGeoTransform(gt);
-            outDs.SetProjection(srcDs.GetProjection());
-
-            var outBand = outDs.GetRasterBand(1);
-            outBand.WriteRaster(0, 0, w, h, result, w, h, 0, 0);
-            outBand.SetNoDataValue(-9999);
-            outBand.ComputeStatistics(false, out _, out _, out _, out _, null, null);
-            outDs.FlushCache();
-            return outPath;
-        }
+            IProgress<(int percent, string label)>? progress = null,
+            CancellationToken cancellationToken = default)
+            => Services.BandMathService.Compute(srcPath, totalBands, outName,
+                BuildFormulaEvaluator(formula, totalBands), progress, cancellationToken);
 
         private static Func<int, float[][], float> BuildFormulaEvaluator(string formula, int totalBands)
         {

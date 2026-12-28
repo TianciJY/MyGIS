@@ -77,6 +77,8 @@ namespace GeoVision.Controls
         private double _swipePosition = 0.5;
 
         public event EventHandler? ViewportChanged;
+        public event EventHandler? ContentVisibilityChanged;
+        private bool _lastContentVisible;
 
         public GpuRasterMapControl()
         {
@@ -114,6 +116,9 @@ namespace GeoVision.Controls
         }
 
         public bool HasRasterLayers => _layers.Count > 0;
+        public bool HasVisibleContent => IsSwipeActive || _layers.Any(layer => layer.IsVisible);
+        public double CenterX => _centerX;
+        public double CenterY => _centerY;
         public bool IsSwipeActive => _swipeLeftProvider != null && _swipeRightProvider != null;
         public double Resolution => _resolution;
 
@@ -294,6 +299,7 @@ namespace GeoVision.Controls
         public void ZoomIn() => ZoomBy(ZoomInFactor, new Point(ViewportWidth * 0.5, ViewportHeight * 0.5));
 
         public void ZoomOut() => ZoomBy(ZoomOutFactor, new Point(ViewportWidth * 0.5, ViewportHeight * 0.5));
+        public void ZoomAt(Point anchor, double factor) => ZoomBy(factor, anchor);
 
         public void ZoomToFullExtent()
         {
@@ -331,6 +337,17 @@ namespace GeoVision.Controls
             _zoomAnimating = false;
             _centerX = worldPoint.X;
             _centerY = worldPoint.Y;
+            OnViewportChanged();
+        }
+
+        public void SetViewport(double centerX, double centerY, double resolution)
+        {
+            if (!HasRasterLayers || !double.IsFinite(centerX) || !double.IsFinite(centerY) ||
+                !double.IsFinite(resolution) || resolution <= 0) return;
+            if (_centerX == centerX && _centerY == centerY && _resolution == resolution) return;
+            _pendingZoomExtent = null;
+            _zoomAnimating = false;
+            _centerX = centerX; _centerY = centerY; _resolution = resolution;
             OnViewportChanged();
         }
 
@@ -1518,8 +1535,13 @@ namespace GeoVision.Controls
             if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-            if (Visibility != Visibility.Visible && HasRasterLayers)
-                Visibility = Visibility.Visible;
+            bool visible = HasVisibleContent;
+            Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (visible != _lastContentVisible)
+            {
+                _lastContentVisible = visible;
+                ContentVisibilityChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
         public void Dispose()

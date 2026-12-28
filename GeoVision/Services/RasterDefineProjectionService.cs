@@ -18,9 +18,18 @@ namespace GeoVision.Services
 
         public static async Task RunAsync(
             RasterDefineProjectionRequest request,
-            IProgress<int>? progress = null)
+            IProgress<int>? progress = null,
+            CancellationToken cancellationToken = default)
         {
-            string targetPath = request.InPlace ? request.InputPath : request.OutputPath;
+            cancellationToken.ThrowIfCancellationRequested();
+            string inputPath = Path.GetFullPath(request.InputPath);
+            string targetPath = Path.GetFullPath(request.InPlace ? request.InputPath : request.OutputPath);
+            if (!File.Exists(inputPath)) throw new FileNotFoundException("输入影像不存在。", inputPath);
+            if (!request.InPlace && string.Equals(inputPath, targetPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("创建新影像时不能覆盖输入影像。");
+            using (var source = Gdal.Open(inputPath, Access.GA_ReadOnly)
+                ?? throw new InvalidDataException("无法读取源影像。"))
+                Helpers.RasterGeoreferenceGuard.ValidateDefinition(source);
             string? directory = Path.GetDirectoryName(targetPath);
             if (string.IsNullOrWhiteSpace(directory))
                 throw new InvalidOperationException("输出路径没有有效的文件夹。");
@@ -29,38 +38,53 @@ namespace GeoVision.Services
             string tempPath = Path.Combine(
                 directory,
                 $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.define.tmp.tif");
-            string backupPath = tempPath + ".backup";
             try
             {
-                await CopyWithProgressAsync(request.InputPath, tempPath, progress);
+                await CopyWithProgressAsync(request.InputPath, tempPath, progress, cancellationToken);
+                // Copy the mask before committing, so a copy error cannot leave
+                // a new raster paired with the previous output's mask.
+                if (File.Exists(request.InputPath + ".msk"))
+                    await CopyWithProgressAsync(request.InputPath + ".msk", tempPath + ".msk", null, cancellationToken);
+                if (File.Exists(request.InputPath + ".aux.xml"))
+                    await CopyWithProgressAsync(request.InputPath + ".aux.xml", tempPath + ".aux.xml", null, cancellationToken);
 
                 await Task.Run(() =>
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    using var source = Gdal.Open(request.InputPath, Access.GA_ReadOnly)
+                        ?? throw new InvalidDataException("无法读取源影像地理信息。");
                     using var dataset = Gdal.Open(tempPath, Access.GA_Update)
                         ?? throw new InvalidDataException("GDAL 无法以更新模式打开临时影像。");
+                    var transform = new double[6];
+                    source.GetGeoTransform(transform);
+                    if (!transform.SequenceEqual(new double[] { 0, 1, 0, 0, 0, 1 }))
+                        dataset.SetGeoTransform(transform); // Includes PAM-derived transforms.
+                    // RPB may exist only as a sidecar next to the original name.
+                    // Embed its RPC domain in the copy before renaming the TIFF.
+                    string[] rpc = source.GetMetadata("RPC") ?? [];
+                    if (rpc.Length > 0 && dataset.SetMetadata(rpc, "RPC") != CPLErr.CE_None)
+                        throw new InvalidDataException("无法保留源影像的 RPC 信息，原文件未修改。");
                     if (dataset.SetProjection(request.TargetWkt) != CPLErr.CE_None)
                         throw new InvalidOperationException("GDAL 写入坐标系定义失败。");
                     dataset.FlushCache();
                 });
+                using (var verification = Gdal.Open(tempPath, Access.GA_ReadOnly))
+                {
+                    if (verification == null || !Helpers.SpatialReferenceHelper.AreSame(
+                            verification.GetProjection(), request.TargetWkt))
+                        throw new InvalidDataException("输出坐标系校验失败，原文件未被替换。");
+                }
                 progress?.Report(95);
 
-                if (File.Exists(targetPath))
-                {
-                    File.Replace(tempPath, targetPath, backupPath, ignoreMetadataErrors: true);
-                    TryDelete(backupPath);
-                }
-                else
-                {
-                    File.Move(tempPath, targetPath);
-                }
-
-                CopyOrRemoveMask(request.InputPath, targetPath);
+                cancellationToken.ThrowIfCancellationRequested();
+                RasterOutputCommit.Commit(tempPath, targetPath);
                 progress?.Report(100);
             }
             catch
             {
                 TryDelete(tempPath);
-                TryDelete(backupPath);
+                TryDelete(tempPath + ".msk");
+                TryDelete(tempPath + ".aux.xml");
                 throw;
             }
         }
@@ -68,7 +92,8 @@ namespace GeoVision.Services
         private static async Task CopyWithProgressAsync(
             string sourcePath,
             string targetPath,
-            IProgress<int>? progress)
+            IProgress<int>? progress,
+            CancellationToken cancellationToken)
         {
             long totalBytes = new FileInfo(sourcePath).Length;
             long copiedBytes = 0;
@@ -92,35 +117,22 @@ namespace GeoVision.Services
 
                 while (true)
                 {
-                    int read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length));
+                    int read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
                     if (read == 0)
                         break;
-                    await target.WriteAsync(buffer.AsMemory(0, read));
+                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                     copiedBytes += read;
                     int percent = totalBytes <= 0
                         ? 90
                         : Math.Clamp((int)(copiedBytes * 90L / totalBytes), 0, 90);
                     progress?.Report(percent);
                 }
-                await target.FlushAsync();
+                await target.FlushAsync(cancellationToken);
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(buffer);
             }
-        }
-
-        private static void CopyOrRemoveMask(string sourcePath, string targetPath)
-        {
-            if (string.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase))
-                return;
-
-            string sourceMask = sourcePath + ".msk";
-            string targetMask = targetPath + ".msk";
-            if (File.Exists(sourceMask))
-                File.Copy(sourceMask, targetMask, overwrite: true);
-            else
-                TryDelete(targetMask);
         }
 
         private static void TryDelete(string path)

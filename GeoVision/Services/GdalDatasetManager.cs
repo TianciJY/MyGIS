@@ -17,12 +17,16 @@ namespace GeoVision.Services
         private static readonly ConcurrentDictionary<int, Process> _overviewWorkers = new();
         private static int _shuttingDown;
 
-        public static DatasetHandle Open(string filePath, IProgress<(int percent, string label)>? progress = null)
+        public static DatasetHandle Open(
+            string filePath,
+            IProgress<(int percent, string label)>? progress = null,
+            CancellationToken cancellationToken = default)
         {
             var normalizedPath = Path.GetFullPath(filePath);
 
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_datasets.TryGetValue(normalizedPath, out var existingHandle))
                 {
                     lock (existingHandle.SyncRoot)
@@ -40,24 +44,32 @@ namespace GeoVision.Services
                 }
 
                 var openLock = _datasetOpenLocks.GetOrAdd(normalizedPath, _ => new object());
-                lock (openLock)
+                while (!Monitor.TryEnter(openLock, 100))
+                    cancellationToken.ThrowIfCancellationRequested();
+                try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (_datasets.TryGetValue(normalizedPath, out existingHandle))
                         continue;
 
-                    var newHandle = CreateHandle(normalizedPath, progress);
+                    var newHandle = CreateHandle(normalizedPath, progress, cancellationToken);
                     newHandle.RefCount = 1;
                     if (_datasets.TryAdd(normalizedPath, newHandle))
                         return newHandle;
 
                     newHandle.DS.Dispose();
                 }
+                finally
+                {
+                    Monitor.Exit(openLock);
+                }
             }
         }
 
         private static DatasetHandle CreateHandle(
             string normalizedPath,
-            IProgress<(int percent, string label)>? progress)
+            IProgress<(int percent, string label)>? progress,
+            CancellationToken cancellationToken)
         {
             EnsureSourceAvailable(normalizedPath);
             string fileName = Path.GetFileName(normalizedPath);
@@ -65,47 +77,66 @@ namespace GeoVision.Services
 
             bool ignoreExternalOverviews = RecoverInterruptedOverviewBuild(normalizedPath, progress, fileName);
             var ds = OpenDataset(normalizedPath, ignoreExternalOverviews);
-            int overviewCount = GetOverviewCount(ds);
-            if (overviewCount > 0 && !HasUsableExistingOverviews(ds))
+            try
             {
-                progress?.Report((3, $"检测到无效金字塔，正在修复 {fileName}"));
-                ds.Dispose();
-                ignoreExternalOverviews = !TryDeleteOverviewArtifacts(normalizedPath);
-                ds = OpenDataset(normalizedPath, ignoreExternalOverviews);
-                overviewCount = GetOverviewCount(ds);
-            }
-
-            if (overviewCount == 0)
-            {
-                ds.Dispose();
-                bool built = !ignoreExternalOverviews &&
-                             BuildOverviewsAtomically(normalizedPath, progress, fileName);
-                ds = OpenDataset(normalizedPath, !built && ignoreExternalOverviews);
-                overviewCount = GetOverviewCount(ds);
-
-                if (built && (overviewCount == 0 || !HasUsableExistingOverviews(ds)))
+                cancellationToken.ThrowIfCancellationRequested();
+                int overviewCount = GetOverviewCount(ds);
+                if (Path.GetExtension(normalizedPath).Equals(".vrt", StringComparison.OrdinalIgnoreCase))
                 {
+                    // Warped VRTs read source overviews on demand. Building a new
+                    // full-size pyramid would defeat lightweight display reprojection.
+                    progress?.Report((90, $"按需读取虚拟影像 {fileName}"));
+                    return new DatasetHandle { DS = ds, FilePath = normalizedPath, OverviewCount = overviewCount };
+                }
+                if (overviewCount > 0 && !HasUsableExistingOverviews(ds))
+                {
+                    progress?.Report((3, $"检测到无效金字塔，正在修复 {fileName}"));
                     ds.Dispose();
-                    TryDeleteOverviewArtifacts(normalizedPath);
-                    ds = OpenDataset(normalizedPath, true);
-                    overviewCount = 0;
+                    ignoreExternalOverviews = !TryDeleteOverviewArtifacts(normalizedPath);
+                    ds = OpenDataset(normalizedPath, ignoreExternalOverviews);
+                    overviewCount = GetOverviewCount(ds);
                 }
 
-                progress?.Report(overviewCount > 0
-                    ? (90, $"金字塔构建完成 {fileName}")
-                    : (90, $"金字塔未完成，使用原始影像 {fileName}"));
-            }
-            else
-            {
-                progress?.Report((90, $"{fileName} 已有金字塔"));
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (overviewCount == 0)
+                {
+                    ds.Dispose();
+                    bool built = !ignoreExternalOverviews &&
+                                 BuildOverviewsAtomically(normalizedPath, progress, fileName, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ds = OpenDataset(normalizedPath, !built && ignoreExternalOverviews);
+                    overviewCount = GetOverviewCount(ds);
 
-            return new DatasetHandle
+                    if (built && (overviewCount == 0 || !HasUsableExistingOverviews(ds)))
+                    {
+                        ds.Dispose();
+                        TryDeleteOverviewArtifacts(normalizedPath);
+                        ds = OpenDataset(normalizedPath, true);
+                        overviewCount = 0;
+                    }
+
+                    progress?.Report(overviewCount > 0
+                        ? (90, $"金字塔构建完成 {fileName}")
+                        : (90, $"金字塔未完成，使用原始影像 {fileName}"));
+                }
+                else
+                {
+                    progress?.Report((90, $"{fileName} 已有金字塔"));
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                return new DatasetHandle
+                {
+                    DS = ds,
+                    FilePath = normalizedPath,
+                    OverviewCount = overviewCount
+                };
+            }
+            catch
             {
-                DS = ds,
-                FilePath = normalizedPath,
-                OverviewCount = overviewCount
-            };
+                ds.Dispose();
+                throw;
+            }
         }
 
         public static DatasetHandle Register(string filePath, Dataset ds)
@@ -145,8 +176,10 @@ namespace GeoVision.Services
         private static bool BuildOverviewsAtomically(
             string sourcePath,
             IProgress<(int percent, string label)>? progress,
-            string fileName)
+            string fileName,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _shuttingDown) != 0)
                 return false;
 
@@ -202,6 +235,7 @@ namespace GeoVision.Services
 
                 while (!worker.WaitForExit(100))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (Volatile.Read(ref _shuttingDown) != 0)
                     {
                         TryKill(worker);
@@ -275,18 +309,19 @@ namespace GeoVision.Services
                         ReportSmoothCompletion(
                             progress,
                             lastReportedDisplayPercent,
-                            $"金字塔构建无响应，使用原始影像 {fileName}");
+                            $"金字塔构建无响应，使用原始影像 {fileName}", cancellationToken);
                         return false;
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 EnsureSourceAvailable(sourcePath);
                 if (worker.ExitCode == 0 && File.Exists(finalOverviewPath))
                 {
                     ReportSmoothCompletion(
                         progress,
                         lastReportedDisplayPercent,
-                        $"正在完成金字塔 {fileName}");
+                        $"正在完成金字塔 {fileName}", cancellationToken);
                     return true;
                 }
 
@@ -295,8 +330,14 @@ namespace GeoVision.Services
                 ReportSmoothCompletion(
                     progress,
                     lastReportedDisplayPercent,
-                    $"金字塔未完成，使用原始影像 {fileName}");
+                    $"金字塔未完成，使用原始影像 {fileName}", cancellationToken);
                 return false;
+            }
+            catch (OperationCanceledException)
+            {
+                if (worker != null)
+                    TryKill(worker);
+                throw;
             }
             catch (FileNotFoundException)
             {
@@ -315,6 +356,13 @@ namespace GeoVision.Services
             {
                 if (worker != null)
                 {
+                    // Wait for a terminated worker to release its temporary TIFF
+                    // handles before attempting cleanup on Windows.
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        worker.WaitForExit(5000);
+                        OverviewBuildWorker.TryDelete(finalOverviewPath + ".geovision.lock");
+                    }
                     _overviewWorkers.TryRemove(worker.Id, out _);
                     worker.Dispose();
                 }
@@ -382,7 +430,8 @@ namespace GeoVision.Services
         private static void ReportSmoothCompletion(
             IProgress<(int percent, string label)>? progress,
             int currentPercent,
-            string label)
+            string label,
+            CancellationToken cancellationToken = default)
         {
             const int targetPercent = 88;
             currentPercent = Math.Clamp(currentPercent, 5, targetPercent);
@@ -395,9 +444,11 @@ namespace GeoVision.Services
                 : 0;
             for (int percent = currentPercent + 1; percent <= targetPercent; percent++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 progress.Report((percent, label));
                 if (delayMilliseconds > 0)
-                    Thread.Sleep(delayMilliseconds);
+                    if (cancellationToken.WaitHandle.WaitOne(delayMilliseconds))
+                        cancellationToken.ThrowIfCancellationRequested();
             }
         }
 

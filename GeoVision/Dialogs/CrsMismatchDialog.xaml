@@ -12,13 +12,15 @@
         </Grid.RowDefinitions>
         <TextBlock x:Name="MessageText" FontSize="13" Foreground="#294155"
                    TextWrapping="Wrap" Margin="0,0,0,18"/>
-        <TextBlock Grid.Row="1" Text="立即重投影会生成新的临时 GeoTIFF，原始影像不会被修改。"
+        <TextBlock x:Name="ReprojectionHint" Grid.Row="1"
                    FontSize="11.5" Foreground="#64748B" TextWrapping="Wrap" Margin="0,0,0,18"/>
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="ReprojectButton" Content="立即重投影" Width="100" Height="32"
+                    IsDefault="True"
                     Margin="0,0,8,0" Click="OnReprojectClick"
                     Background="#1677A8" Foreground="White" BorderThickness="0" Cursor="Hand"/>
-            <Button Content="继续加载" Width="90" Height="32" Margin="0,0,8,0"
+            <Button Content="按原坐标加载" Width="100" Height="32" Margin="0,0,8,0"
+                    ToolTip="不会转换坐标，图层可能无法与当前地图正确叠加"
                     Click="OnContinueClick" Background="#E5EDF2" Foreground="#294155"
                     BorderThickness="0" Cursor="Hand"/>
             <Button Content="取消" Width="70" Height="32" Click="OnCancelClick"

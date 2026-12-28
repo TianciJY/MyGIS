@@ -21,6 +21,7 @@ namespace GeoVision.Dialogs
         ];
 
         private string? _autoOutputPath;
+        private readonly CancellationTokenSource _previewCancellation = new();
 
         public RasterReprojectionRequest? Request { get; private set; }
 
@@ -31,6 +32,8 @@ namespace GeoVision.Dialogs
             foreach (var target in CommonTargetCrs)
                 TargetCrsBox.Items.Add(target);
             TargetCrsBox.Text = "EPSG:4326";
+            RefreshTargetUnits();
+            Closed += (_, _) => _previewCancellation.Cancel();
 
             foreach (var layer in rasterLayers)
                 InputBox.Items.Add(layer);
@@ -56,7 +59,7 @@ namespace GeoVision.Dialogs
             => RefreshSourceInfo();
 
         private void OnTargetCrsLostFocus(object sender, RoutedEventArgs e)
-            => UpdateDefaultOutputPath();
+        { UpdateDefaultOutputPath(); RefreshTargetUnits(); }
 
         private void OnSelectTargetCrs(object sender, RoutedEventArgs e)
         {
@@ -65,6 +68,7 @@ namespace GeoVision.Dialogs
             {
                 TargetCrsBox.Text = picker.SelectedCrs;
                 UpdateDefaultOutputPath();
+                RefreshTargetUnits();
             }
         }
 
@@ -117,7 +121,7 @@ namespace GeoVision.Dialogs
                 if (string.IsNullOrWhiteSpace(projection))
                 {
                     SourceInfoText.Text =
-                        $"尺寸：{dataset.RasterXSize}×{dataset.RasterYSize}，{dataset.RasterCount} 波段；缺少坐标系，请先使用“定义投影”。";
+                        $"尺寸：{dataset.RasterXSize}×{dataset.RasterYSize}，{dataset.RasterCount} 波段；缺少坐标系。仅当已知像元坐标所属坐标系时才能定义投影；RPC 影像需先正射处理。";
                     SourceInfoText.Foreground = System.Windows.Media.Brushes.Firebrick;
                     UpdateDefaultOutputPath();
                     return;
@@ -154,7 +158,9 @@ namespace GeoVision.Dialogs
                 return;
 
             string target = SpatialReferenceHelper.NormalizeInput(TargetCrsBox.Text);
-            string suffix = Regex.Replace(target, @"[^A-Za-z0-9]+", "_").Trim('_');
+            string identifier = SpatialReferenceHelper.TryParse(target, out var parsed, out _) && parsed != null
+                ? parsed.Identifier : "reprojected";
+            string suffix = Regex.Replace(identifier, @"[^A-Za-z0-9]+", "_").Trim('_');
             if (string.IsNullOrWhiteSpace(suffix))
                 suffix = "reprojected";
             string directory = Path.GetDirectoryName(input) ?? Environment.CurrentDirectory;
@@ -163,7 +169,52 @@ namespace GeoVision.Dialogs
             OutputBox.Text = _autoOutputPath;
         }
 
-        private void OnRunClick(object sender, RoutedEventArgs e)
+        private void RefreshTargetUnits()
+        {
+            if (SpatialReferenceHelper.TryParse(TargetCrsBox.Text, out var details, out _) && details != null)
+                ResolutionUnitText.Text = $"目标像元单位：{(details.Unit == "metre" ? "米" : details.Unit == "degree" ? "度" : details.Unit)}（{details.DisplayName}）";
+            else ResolutionUnitText.Text = "目标坐标系尚未验证，无法确定像元单位。";
+            PreviewText.Text = "参数改变后请重新预估；压缩后的实际文件大小可能不同。";
+        }
+
+        private static string FormatBytes(long bytes) => $"{bytes / (1024d * 1024 * 1024):F2} GiB";
+
+        private async Task<RasterReprojectionService.OutputEstimate> EstimateOutputAsync(string input,
+            string output, string target, double? resolution)
+        {
+            IsEnabled = false;
+            PreviewText.Text = "正在预估输出网格…";
+            try
+            {
+                var estimate = await RasterReprojectionService.EstimateAsync(input, output, target,
+                    resolution, _previewCancellation.Token);
+                PreviewText.Text = $"输出：{estimate.Width:N0} × {estimate.Height:N0}；像元：{estimate.PixelX:G8} × {estimate.PixelY:G8}\n" +
+                    $"未压缩像元数据约 {FormatBytes(estimate.EstimatedBytes)}；建议余量 {FormatBytes(estimate.RecommendedBytes)}；磁盘可用 {FormatBytes(estimate.FreeBytes)}。";
+                return estimate;
+            }
+            finally { IsEnabled = true; }
+        }
+
+        private async void OnPreviewClick(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                double? resolution = null;
+                if (!string.IsNullOrWhiteSpace(ResolutionBox.Text))
+                {
+                    if (!double.TryParse(ResolutionBox.Text, NumberStyles.Float, CultureInfo.CurrentCulture, out double value) &&
+                        !double.TryParse(ResolutionBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                        throw new InvalidDataException("目标像元大小必须是有效数字。");
+                    resolution = value;
+                }
+                await EstimateOutputAsync(InputBox.Text.Trim(), OutputBox.Text.Trim(),
+                    SpatialReferenceHelper.NormalizeInput(TargetCrsBox.Text), resolution);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { PreviewText.Text = $"预估失败：{ex.Message}"; }
+        }
+
+        private async void OnRunClick(object sender, RoutedEventArgs e)
         {
             string input = InputBox.Text.Trim();
             if (!File.Exists(input))
@@ -175,7 +226,7 @@ namespace GeoVision.Dialogs
 
             if (!TryReadProjection(input, out string sourceProjection))
             {
-                MessageBox.Show(this, "输入影像没有可用的坐标系。请先使用“定义投影”写入正确的源坐标系。", "投影转换",
+                MessageBox.Show(this, "输入影像没有可用的坐标系。仅在已知像元坐标所属坐标系时使用“定义投影”；RPC 影像应先正射处理。", "投影转换",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -211,9 +262,15 @@ namespace GeoVision.Dialogs
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            output = Path.GetFullPath(output);
+            try { output = Path.GetFullPath(output); }
+            catch (Exception ex) { MessageBox.Show(this, $"输出路径无效：{ex.Message}", "投影转换"); return; }
             if (string.IsNullOrWhiteSpace(Path.GetExtension(output)))
                 output += ".tif";
+            if (Path.GetExtension(output).ToLowerInvariant() is not (".tif" or ".tiff"))
+            {
+                MessageBox.Show(this, "输出文件扩展名必须为 .tif 或 .tiff。", "投影转换");
+                return;
+            }
             if (string.Equals(Path.GetFullPath(input), output, StringComparison.OrdinalIgnoreCase))
             {
                 MessageBox.Show(this, "输出文件不能覆盖输入影像。", "投影转换",
@@ -245,6 +302,22 @@ namespace GeoVision.Dialogs
             }
 
             string resampling = (ResamplingBox.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "bilinear";
+            try
+            {
+                var estimate = await EstimateOutputAsync(input, output, targetCrs, resolution);
+                if (!IsLoaded) return;
+                if (estimate.FreeBytes < estimate.RecommendedBytes)
+                {
+                    MessageBox.Show(this, "输出磁盘余量不足以安全创建临时结果，请释放空间或增大目标像元大小。", "磁盘空间不足");
+                    return;
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"无法建立目标网格：\n{ex.Message}", "投影转换");
+                return;
+            }
             Request = new RasterReprojectionRequest(
                 Path.GetFullPath(input),
                 output,

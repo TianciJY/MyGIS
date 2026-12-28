@@ -14,7 +14,7 @@
             <Grid.ColumnDefinitions><ColumnDefinition Width="105"/><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
             <TextBlock Text="输入矢量" VerticalAlignment="Center" Foreground="#334155"/>
             <ComboBox x:Name="InputBox" Grid.Column="1" Height="30" IsEditable="True"
-                      DisplayMemberPath="Name" SelectionChanged="OnInputChanged"/>
+                      DisplayMemberPath="Name" SelectionChanged="OnInputChanged" LostKeyboardFocus="OnInputLostFocus"/>
             <Button Grid.Column="2" Content="浏览" Height="30" Margin="8,0,0,0" Click="OnBrowseInput"/>
         </Grid>
         <Grid Grid.Row="1" Margin="0,0,0,12">
@@ -23,10 +23,17 @@
             <TextBox x:Name="TargetCrsBox" Grid.Column="1" Height="30" VerticalContentAlignment="Center"/>
             <Button Grid.Column="2" Content="选择" Height="30" Margin="8,0,0,0" Click="OnSelectCrs"/>
         </Grid>
-        <TextBlock Grid.Row="2" x:Name="InfoText" Foreground="#526678" TextWrapping="Wrap" Margin="0,0,0,12"/>
+        <StackPanel Grid.Row="2" Margin="0,0,0,12">
+            <ComboBox x:Name="FormatBox" Height="30" SelectedIndex="0" SelectionChanged="OnFormatChanged" Margin="105,0,0,8">
+                <ComboBoxItem Content="GeoJSON（转换后加载；非 WGS84 使用旧版 CRS 扩展）" Tag=".geojson"/>
+                <ComboBoxItem Content="GeoPackage（支持投影坐标；仅导出，暂不加载到地图）" Tag=".gpkg"/>
+            </ComboBox>
+            <TextBlock x:Name="InfoText" Foreground="#526678" TextWrapping="Wrap"/>
+            <TextBlock Text="精度提示：由 GDAL/PROJ 自动选择转换。跨基准转换可能需要当地参数或格网；转换成功不等于满足测量精度。" Foreground="#92400E" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
         <Grid Grid.Row="3" Margin="0,0,0,16">
             <Grid.ColumnDefinitions><ColumnDefinition Width="105"/><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
-            <TextBlock Text="输出 GeoJSON" VerticalAlignment="Center" Foreground="#334155"/>
+            <TextBlock Text="输出文件" VerticalAlignment="Center" Foreground="#334155"/>
             <TextBox x:Name="OutputBox" Grid.Column="1" Height="30" VerticalContentAlignment="Center"/>
             <Button Grid.Column="2" Content="浏览" Height="30" Margin="8,0,0,0" Click="OnBrowseOutput"/>
         </Grid>

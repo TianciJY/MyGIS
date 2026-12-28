@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace GeoVision.Services
 {
@@ -16,16 +17,57 @@ namespace GeoVision.Services
 
     public static class RasterReprojectionService
     {
+        public sealed record OutputEstimate(int Width, int Height, double PixelX, double PixelY,
+            long EstimatedBytes, long FreeBytes, long RecommendedBytes);
+
+        public static async Task<OutputEstimate> EstimateAsync(string input, string output, string target,
+            double? resolution, CancellationToken token = default)
+        {
+            var info = new ProcessStartInfo(GetPythonPath())
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            info.ArgumentList.Add("-X"); info.ArgumentList.Add("utf8");
+            foreach (string arg in new[] { GetScriptPath(), "--inspect", "--input", input,
+                "--output", output, "--target-crs", target }) info.ArgumentList.Add(arg);
+            if (resolution.HasValue)
+            {
+                info.ArgumentList.Add("--resolution");
+                info.ArgumentList.Add(resolution.Value.ToString("R", CultureInfo.InvariantCulture));
+            }
+            using var process = new Process { StartInfo = info };
+            token.ThrowIfCancellationRequested();
+            if (!process.Start()) throw new IOException("无法启动输出网格预估。");
+            using var registration = token.Register(() =>
+            {
+                try { if (!process.HasExited) process.Kill(true); } catch { }
+            });
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync(token);
+            string result = await stdout;
+            string error = await stderr;
+            token.ThrowIfCancellationRequested();
+            if (process.ExitCode != 0) throw new InvalidDataException(FriendlyWorkerError(error));
+            return JsonSerializer.Deserialize<OutputEstimate>(result)
+                ?? throw new InvalidDataException("未获得有效的输出网格预估。");
+        }
+
         private static readonly Regex ProgressRegex = new(
             @"\bReproject:\s*(?<percent>\d+(?:\.\d+)?)%",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         public static string GetPythonPath()
         {
-            string bundled = Path.Combine(
-                AppDomain.CurrentDomain.BaseDirectory,
-                "python_env", "runtime", "python", "python.exe");
-            return File.Exists(bundled) ? bundled : "python";
+            for (DirectoryInfo? directory = new(AppDomain.CurrentDomain.BaseDirectory);
+                 directory != null; directory = directory.Parent)
+            {
+                string bundled = Path.Combine(directory.FullName, "python_env", "runtime", "python", "python.exe");
+                if (File.Exists(bundled)) return bundled;
+            }
+            return "python";
         }
 
         public static string GetScriptPath()
@@ -36,8 +78,10 @@ namespace GeoVision.Services
         public static async Task RunAsync(
             RasterReprojectionRequest request,
             Action<Process>? onProcessCreated = null,
-            IProgress<int>? progress = null)
+            IProgress<int>? progress = null,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string inputPath = Path.GetFullPath(request.InputPath);
             string outputPath = Path.GetFullPath(request.OutputPath);
             if (!File.Exists(inputPath))
@@ -53,6 +97,7 @@ namespace GeoVision.Services
             if (string.IsNullOrWhiteSpace(outputDirectory))
                 throw new InvalidOperationException("输出路径没有有效的文件夹。");
             Directory.CreateDirectory(outputDirectory);
+            string cancelFile = Path.Combine(outputDirectory, $".geovision-reproject-{Guid.NewGuid():N}.cancel");
 
             var startInfo = new ProcessStartInfo
             {
@@ -65,6 +110,7 @@ namespace GeoVision.Services
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8
             };
+            startInfo.ArgumentList.Add("-X"); startInfo.ArgumentList.Add("utf8");
             startInfo.ArgumentList.Add(scriptPath);
             startInfo.ArgumentList.Add("--input");
             startInfo.ArgumentList.Add(inputPath);
@@ -74,6 +120,8 @@ namespace GeoVision.Services
             startInfo.ArgumentList.Add(request.TargetCrs);
             startInfo.ArgumentList.Add("--resampling");
             startInfo.ArgumentList.Add(request.Resampling);
+            startInfo.ArgumentList.Add("--cancel-file");
+            startInfo.ArgumentList.Add(cancelFile);
             if (request.Resolution.HasValue)
             {
                 startInfo.ArgumentList.Add("--resolution");
@@ -86,24 +134,32 @@ namespace GeoVision.Services
             process.OutputDataReceived += (_, e) => AppendLine(output, e.Data, progress);
             process.ErrorDataReceived += (_, e) => AppendLine(output, e.Data, progress);
 
-            if (!process.Start())
-                throw new InvalidOperationException("无法启动影像重投影进程。");
-            onProcessCreated?.Invoke(process);
-
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            await process.WaitForExitAsync();
-            process.WaitForExit();
-
-            if (process.ExitCode != 0)
+            try
             {
-                throw new InvalidOperationException(output.Length == 0
-                    ? $"影像重投影失败，退出码 {process.ExitCode}。"
-                    : output.ToString().Trim());
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!process.Start())
+                    throw new InvalidOperationException("无法启动影像重投影进程。");
+                onProcessCreated?.Invoke(process);
+                using var registration = cancellationToken.Register(() =>
+                {
+                    // Let the worker close datasets and remove staging files.
+                    // In particular, never kill it during the final commit.
+                    try { File.WriteAllText(cancelFile, "cancel"); }
+                    catch { /* Output device may have been disconnected. */ }
+                });
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                await process.WaitForExitAsync();
+                process.WaitForExit();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException(output.Length == 0
+                        ? $"影像重投影失败，退出码 {process.ExitCode}。" : FriendlyWorkerError(output.ToString()));
 
-            if (!File.Exists(outputPath))
-                throw new FileNotFoundException("重投影进程结束，但没有生成输出文件。", outputPath);
+                if (!File.Exists(outputPath))
+                    throw new FileNotFoundException("重投影进程结束，但没有生成输出文件。", outputPath);
+            }
+            finally { RasterOutputCommit.TryDelete(cancelFile); }
         }
 
         private static void AppendLine(
@@ -127,6 +183,16 @@ namespace GeoVision.Services
             }
 
             progress.Report(Math.Clamp((int)Math.Round(percent), 0, 100));
+        }
+
+        private static string FriendlyWorkerError(string text)
+        {
+            System.Diagnostics.Debug.WriteLine(text);
+            string? message = text.Split('\n').LastOrDefault(line =>
+                line.StartsWith("ValueError:", StringComparison.Ordinal) ||
+                line.StartsWith("OSError:", StringComparison.Ordinal) ||
+                line.StartsWith("RuntimeError:", StringComparison.Ordinal));
+            return message == null ? text.Trim() : message[(message.IndexOf(':') + 1)..].Trim();
         }
     }
 }

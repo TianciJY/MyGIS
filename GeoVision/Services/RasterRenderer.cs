@@ -73,10 +73,12 @@ namespace GeoVision.Services
 
         public static int GetBandCount(Dataset ds) => ds.RasterCount;
 
-        public static bool HasFiniteDisplayPixels(Dataset ds, IReadOnlyList<int> bandIndexes)
+        public static bool HasFiniteDisplayPixels(
+            Dataset ds, IReadOnlyList<int> bandIndexes, CancellationToken cancellationToken = default)
         {
             foreach (int bandIndex in bandIndexes)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!TryGetBand(ds, bandIndex, out var band) || band == null)
                     return false;
 
@@ -94,6 +96,7 @@ namespace GeoVision.Services
                 }
 
                 band.GetNoDataValue(out double noData, out int hasNoData);
+                cancellationToken.ThrowIfCancellationRequested();
                 bool hasFiniteValue = values.Any(value =>
                     float.IsFinite(value) &&
                     (hasNoData == 0 || Math.Abs(value - noData) >= 0.0001));
@@ -160,8 +163,10 @@ namespace GeoVision.Services
 
         public static StretchParameters ComputeStretchParameters(
             Dataset ds, int[] sourceBandIndexes, RasterRendererType type,
-            StretchType stretchType = StretchType.PercentClip)
+            StretchType stretchType = StretchType.PercentClip,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var cacheKey = BuildStretchCacheKey(ds, sourceBandIndexes, type, stretchType);
             if (cacheKey != null && StretchCache.TryGetValue(cacheKey, out var cached))
                 return CloneStretchParameters(cached);
@@ -188,6 +193,7 @@ namespace GeoVision.Services
 
             for (int b = 0; b < displayBands; b++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!TryGetBand(ds, sourceBandIndexes[b], out var sourceBand) || sourceBand == null)
                 {
                     lo[b] = 0;
@@ -200,6 +206,7 @@ namespace GeoVision.Services
                 sourceBand.GetMaximum(out double bandMax, out int hasMax);
                 var minMax = new double[2];
                 sourceBand.ComputeRasterMinMax(minMax, 1);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (IsFiniteRange(minMax[0], minMax[1]))
                 {
                     bandMin = minMax[0];
@@ -217,7 +224,7 @@ namespace GeoVision.Services
                 hasNoData[b] = hasNdv != 0;
                 noDataValues[b] = ndv;
 
-                var band = SelectStatisticsBand(sourceBand, bandMin, bandMax, out int sampleW, out int sampleH);
+                var band = SelectStatisticsBand(sourceBand, bandMin, bandMax, out int sampleW, out int sampleH, cancellationToken);
                 if (band == null) { lo[b] = 0; hi[b] = 1; sortedValues[b] = new List<float>(); continue; }
 
                 int totalSamples = sampleW * sampleH;
@@ -225,6 +232,7 @@ namespace GeoVision.Services
                 Gdal.SetThreadLocalConfigOption("GDAL_RASTERIO_RESAMPLING", "NEAREST");
                 band.ReadRaster(0, 0, band.XSize, band.YSize, buf, sampleW, sampleH, 0, 0);
                 byte[]? validMask = ReadValidityMask(band, sampleW, sampleH);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 var values = new List<float>(Math.Min(totalSamples, MaxStoredSamples));
                 double sum = 0;
@@ -234,6 +242,7 @@ namespace GeoVision.Services
 
                 for (int i = 0; i < buf.Length; i++)
                 {
+                    if ((i & 16383) == 0) cancellationToken.ThrowIfCancellationRequested();
                     if (validMask != null && validMask[i] == 0) continue;
                     float v = buf[i];
                     if (float.IsNaN(v) || float.IsInfinity(v)) continue;
@@ -251,6 +260,7 @@ namespace GeoVision.Services
 
                 for (int i = 0; i < buf.Length; i++)
                 {
+                    if ((i & 16383) == 0) cancellationToken.ThrowIfCancellationRequested();
                     if (validMask != null && validMask[i] == 0) continue;
                     float v = buf[i];
                     if (float.IsNaN(v) || float.IsInfinity(v)) continue;
@@ -309,6 +319,7 @@ namespace GeoVision.Services
             };
 
             ApplyStretch(result);
+            cancellationToken.ThrowIfCancellationRequested();
             if (cacheKey != null)
                 StretchCache[cacheKey] = CloneStretchParameters(result);
             TrySavePersistentStretch(ds, sourceBandIndexes, type, stretchType, result);
@@ -318,10 +329,12 @@ namespace GeoVision.Services
 
         public static StretchParameters ComputeDisplayStretchParameters(
             Dataset ds, int[] sourceBandIndexes, RasterRendererType type,
-            StretchType stretchType = StretchType.PercentClip)
+            StretchType stretchType = StretchType.PercentClip,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (type != RasterRendererType.Rgb || sourceBandIndexes.Length <= 1)
-                return ComputeStretchParameters(ds, sourceBandIndexes, type, stretchType);
+                return ComputeStretchParameters(ds, sourceBandIndexes, type, stretchType, cancellationToken);
 
             var cacheKey = BuildStretchCacheKey(ds, sourceBandIndexes, type, stretchType);
             if (cacheKey != null && StretchCache.TryGetValue(cacheKey, out var cached))
@@ -338,7 +351,7 @@ namespace GeoVision.Services
             var perBand = new StretchParameters[sourceBandIndexes.Length];
             for (int i = 0; i < sourceBandIndexes.Length; i++)
                 perBand[i] = ComputeStretchParameters(
-                    ds, new[] { sourceBandIndexes[i] }, RasterRendererType.Gray, stretchType);
+                    ds, new[] { sourceBandIndexes[i] }, RasterRendererType.Gray, stretchType, cancellationToken);
 
             var result = ComposeBandIndependentStretch(perBand, stretchType);
             if (cacheKey != null)
@@ -400,7 +413,9 @@ namespace GeoVision.Services
         private static T FirstOrDefault<T>(T[] values, T fallback)
             => values.Length > 0 ? values[0] : fallback;
 
-        private static Band? SelectStatisticsBand(Band sourceBand, double fullMin, double fullMax, out int sampleW, out int sampleH)
+        private static Band? SelectStatisticsBand(
+            Band sourceBand, double fullMin, double fullMax, out int sampleW, out int sampleH,
+            CancellationToken cancellationToken = default)
         {
             Band selectedBand = sourceBand;
             int selectedMaxDim = Math.Max(sourceBand.XSize, sourceBand.YSize);
@@ -409,6 +424,7 @@ namespace GeoVision.Services
 
             for (int i = 0; i < overviewCount; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var overview = sourceBand.GetOverview(i);
                 if (overview == null || !IsBandRangeCompatible(overview, fullMin, fullMax))
                     continue;

@@ -20,13 +20,14 @@ namespace GeoVision.Helpers
                 using var srcSr = new SpatialReference("");
                 if (srcSr.SetFromUserInput(sourceCrsStr.Trim()) != 0)
                     return (x, y);
-                using (var wgs84 = new SpatialReference("EPSG:4326"))
-                {
-                    if (srcSr.IsSameGeogCS(wgs84) != 0)
-                        return (x, y);
-                }
                 using var dstSr = new SpatialReference("");
                 dstSr.ImportFromEPSG(4326);
+                srcSr.SetAxisMappingStrategy(AxisMappingStrategy.OAMS_TRADITIONAL_GIS_ORDER);
+                dstSr.SetAxisMappingStrategy(AxisMappingStrategy.OAMS_TRADITIONAL_GIS_ORDER);
+                // Sharing a datum is not the same as sharing a coordinate
+                // system: UTM and Web Mercator still need inverse projection.
+                if (srcSr.IsSame(dstSr, Array.Empty<string>()) != 0)
+                    return (x, y);
 
                 using var transform = new OSGeo.OSR.CoordinateTransformation(srcSr, dstSr);
                 double[] point = { x, y, 0 };
@@ -148,6 +149,9 @@ namespace GeoVision.Helpers
             if (string.IsNullOrEmpty(crs) || crs == "未知")
                 return "未知";
 
+            if (SpatialReferenceHelper.TryParse(crs, out var details, out _) && details != null)
+                return details.DisplayName;
+
             int code = ParseEpsgCode(crs);
             if (code != 4326 || crs.StartsWith("EPSG:", StringComparison.OrdinalIgnoreCase))
             {
@@ -196,17 +200,11 @@ namespace GeoVision.Helpers
                 4326 => "WGS 84 (经纬度)",
                 3857 => "Web Mercator (米制)",
                 4490 => "CGCS2000 地理坐标系",
-                4479 => "CGCS2000 / 3° 高斯-克吕格",
                 4214 => "Beijing 1954 地理坐标系",
                 4610 => "Xian 1980 地理坐标系",
                 4322 => "WGS 72",
                 4269 => "NAD 83",
                 4277 => "OSGB 1936",
-                >= 4523 and <= 4549 => $"CGCS2000 / 3° 高斯-克吕格 {106 + (code - 4523) * 3}°E",
-                >= 4491 and <= 4499 => $"CGCS2000 / 3° 高斯-克吕格",
-                >= 4511 and <= 4533 => $"CGCS2000 / 6° 高斯-克吕格",
-                >= 2349 and <= 2379 => $"Xian 1980 / 3° 高斯-克吕格",
-                >= 4327 and <= 4339 => $"WGS 84 / 3° 高斯-克吕格",
                 _ => null
             };
         }

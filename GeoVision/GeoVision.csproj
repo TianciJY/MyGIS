@@ -10,13 +10,14 @@
     <AssemblyName>GeoVision</AssemblyName>
     <RootNamespace>GeoVision</RootNamespace>
     <ApplicationIcon>Assets\GeoVision.ico</ApplicationIcon>
-    <Version>1.4.7</Version>
-    <AssemblyVersion>1.4.7.0</AssemblyVersion>
-    <FileVersion>1.4.7.0</FileVersion>
+    <Version>1.4.35</Version>
+    <AssemblyVersion>1.4.35.0</AssemblyVersion>
+    <FileVersion>1.4.35.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>
     <Resource Include="Assets\GeoVision.ico" />
+    <InternalsVisibleTo Include="LocalAiTests" />
     <PackageReference Include="Mapsui.Extensions" Version="5.0.2" />
     <PackageReference Include="Mapsui.Wpf" Version="5.0.2" />
     <PackageReference Include="MaxRev.Gdal.Core" Version="3.13.1.534" />
@@ -31,7 +32,7 @@
     <Content Include="..\python_env\runtime\**\*"
              Link="python_env\runtime\%(RecursiveDir)%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest"
-             Condition="Exists('..\python_env\runtime')" />
+             Condition="Exists('..\python_env\runtime') And '$(BundlePythonRuntime)' != 'false'" />
     <Content Include="Scripts\**\*"
              CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

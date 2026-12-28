@@ -9,7 +9,9 @@ namespace GeoVision.Dialogs
     {
         CurrentView,
         Rectangle,
-        VectorBoundary
+        VectorBoundary,
+        Polygon,
+        RasterBoundary
     }
 
     public sealed record VectorClipLayerInfo(string Name, string FilePath, string? Crs);
@@ -19,7 +21,9 @@ namespace GeoVision.Dialogs
         string OutputPath,
         RasterClipMode Mode,
         string? VectorPath,
-        bool LoadResult);
+        bool LoadResult,
+        string? ReferenceRasterPath = null,
+        bool ReferenceValidOnly = false);
 
     public partial class RasterClipDialog : Window
     {
@@ -32,10 +36,14 @@ namespace GeoVision.Dialogs
             InitializeComponent();
             RasterCombo.ItemsSource = rasterLayers;
             VectorCombo.ItemsSource = vectorLayers;
+            ReferenceRasterCombo.ItemsSource = rasterLayers;
             if (rasterLayers.Count > 0)
                 RasterCombo.SelectedIndex = 0;
             if (vectorLayers.Count > 0)
                 VectorCombo.SelectedIndex = 0;
+            if (rasterLayers.Count > 1)
+                ReferenceRasterCombo.SelectedIndex = 1;
+            UpdateModeHint();
         }
 
         private RasterClipMode SelectedMode
@@ -59,6 +67,21 @@ namespace GeoVision.Dialogs
             VectorRow.Visibility = SelectedMode == RasterClipMode.VectorBoundary
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+            if (ReferenceRow != null)
+                ReferenceRow.Visibility = SelectedMode == RasterClipMode.RasterBoundary
+                    ? Visibility.Visible : Visibility.Collapsed;
+            UpdateModeHint();
+        }
+
+        private void UpdateModeHint()
+        {
+            if (ModeHint == null || RunClipButton == null) return;
+            RunClipButton.Content = SelectedMode == RasterClipMode.Polygon ? "开始绘制" : "开始裁剪";
+            ModeHint.Text = SelectedMode == RasterClipMode.Polygon
+                ? "在地图上左键逐点绘制，双击/右键/Enter 闭合；Backspace 撤销，Esc 取消。闭合后可拖动顶点，点击“确认裁剪”输出。边界外设为无效区域，不改变原图。"
+                : SelectedMode == RasterClipMode.RasterBoundary
+                ? "按参考栅格外边界与输入影像的重叠范围裁剪，支持旋转和不同坐标系。勾选有效区域后排除参考栅格的无效像元（未标记的黑色不排除，处理较慢）。保留输入影像的坐标系、分辨率和像元网格，不进行配准。"
+                : "裁剪会另存为 GeoTIFF，原始影像不变；多边形或矢量边界外的像元设为无效区域。";
         }
 
         private void OnRasterChanged(object sender, SelectionChangedEventArgs e)
@@ -87,6 +110,31 @@ namespace GeoVision.Dialogs
                 OutputBox.Text = dialog.FileName;
         }
 
+        private void OnBrowseReference(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "选择用于确定裁剪边界的参考栅格",
+                Filter = "栅格影像|*.tif;*.tiff;*.vrt;*.img;*.jp2;*.dem;*.asc|所有文件|*.*",
+                CheckFileExists = true
+            };
+            if (dialog.ShowDialog(this) == true)
+            {
+                ReferenceRasterCombo.SelectedIndex = -1;
+                ReferenceRasterCombo.Text = dialog.FileName;
+            }
+        }
+
+        // Both the editable path and loaded-layer selection resolve through one path.
+        private string GetReferenceRasterPath()
+        {
+            string path = ReferenceRasterCombo.Text.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("请选择参考栅格文件。");
+            path = Path.GetFullPath(path);
+            if (!File.Exists(path)) throw new FileNotFoundException("参考栅格文件不存在。", path);
+            return path;
+        }
+
         private void OnRunClick(object sender, RoutedEventArgs e)
         {
             if (RasterCombo.SelectedItem is not RasterLayerInfo raster)
@@ -104,15 +152,26 @@ namespace GeoVision.Dialogs
                 return;
             }
 
-            output = Path.GetFullPath(output);
+            try { output = Path.GetFullPath(output); }
+            catch (Exception ex) { MessageBox.Show(this, $"输出路径无效：{ex.Message}", "影像裁剪"); return; }
             if (string.IsNullOrWhiteSpace(Path.GetExtension(output)))
                 output += ".tif";
+            if (Path.GetExtension(output).ToLowerInvariant() is not (".tif" or ".tiff"))
+            { MessageBox.Show(this, "输出文件必须是 .tif 或 .tiff。", "影像裁剪"); return; }
             if (string.Equals(Path.GetFullPath(raster.FilePath), output,
                     StringComparison.OrdinalIgnoreCase))
             {
                 MessageBox.Show(this, "输出文件不能覆盖输入影像。", "影像裁剪",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
+            }
+            string? referenceRasterPath = null;
+            if (SelectedMode == RasterClipMode.RasterBoundary)
+            {
+                try { referenceRasterPath = GetReferenceRasterPath(); }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, "影像裁剪"); return; }
+                if (string.Equals(referenceRasterPath, output, StringComparison.OrdinalIgnoreCase))
+                { MessageBox.Show(this, "输出文件不能覆盖参考栅格。", "影像裁剪"); return; }
             }
             if (File.Exists(output) && MessageBox.Show(this,
                     "输出文件已经存在，是否覆盖？", "影像裁剪",
@@ -136,7 +195,9 @@ namespace GeoVision.Dialogs
                 output,
                 SelectedMode,
                 vectorPath,
-                LoadResultBox.IsChecked == true);
+                LoadResultBox.IsChecked == true,
+                referenceRasterPath,
+                ReferenceValidOnlyBox.IsChecked == true);
             DialogResult = true;
         }
 

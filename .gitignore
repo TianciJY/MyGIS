@@ -15,6 +15,8 @@ publish/
 
 # Local Python runtime and model assets
 python_env/
+optional/
+*.safetensors
 **/python_env/
 **/fusion_model/
 *.pth
@@ -24,6 +26,18 @@ python_env/
 # Local Codex work artifacts
 .codex_work/
 tmp/
+
+# Machine-specific deployment and checks tied to private test datasets
+/tools/*-tests/deploy_shortcut.ps1
+/tools/fusion/deploy_gf2_selector.ps1
+/tools/fusion/deploy_p15.ps1
+/tools/fusion/inspect_p15_ui.ps1
+/tools/fusion/smoke_p15_ui.ps1
+/tools/fusion/smoke_gf2_selector.ps1
+/tools/fusion/check_p15_real_io.py
+/tools/fusion/verify_gf2_port.py
+/tools/fusion/verify_p15_port.py
+/tools/raster-streaming-tests/benchmark-results-*.json
 
 # Python caches
 __pycache__/

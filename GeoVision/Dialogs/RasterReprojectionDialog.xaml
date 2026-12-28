@@ -1,7 +1,7 @@
 <Window x:Class="GeoVision.Dialogs.RasterReprojectionDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="投影转换（重投影）" Width="660" Height="500" MinWidth="590" MinHeight="470"
+        Title="投影转换（重投影）" Width="710" Height="660" MinWidth="660" MinHeight="640"
         WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip"
         Background="#F8FAFC">
     <Grid Margin="18">
@@ -69,9 +69,12 @@
                      VerticalContentAlignment="Center" ToolTip="留空时由 GDAL 自动估算；单位为目标坐标系单位"/>
         </Grid>
 
-        <TextBlock Grid.Row="4" Margin="98,-4,0,10" Foreground="#64748B"
-                   Text="可直接选择完整 EPSG 坐标系库，也可输入 EPSG、WKT、PROJ 字符串或从其他影像/.prj 导入；目标像元大小留空时自动估算。"
-                   TextWrapping="Wrap"/>
+        <StackPanel Grid.Row="4" Margin="98,-4,0,10">
+            <TextBlock x:Name="ResolutionUnitText" Foreground="#1E3A8A" TextWrapping="Wrap"/>
+            <TextBlock Foreground="#64748B" Text="像元大小留空时自动估算。经纬度坐标系的单位是度，不是米。" TextWrapping="Wrap"/>
+            <Button x:Name="PreviewButton" Content="预估输出网格 / 磁盘空间" HorizontalAlignment="Left" Padding="10,5" Margin="0,6,0,5" Click="OnPreviewClick"/>
+            <TextBlock x:Name="PreviewText" Text="转换前将再次核对输出尺寸与磁盘余量；压缩后的实际文件大小可能不同。" Foreground="#526678" TextWrapping="Wrap"/>
+        </StackPanel>
 
         <Grid Grid.Row="5" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
@@ -88,13 +91,13 @@
         <Border Grid.Row="6" Background="#FFFBEB" BorderBrush="#FDE68A"
                 BorderThickness="1" CornerRadius="4" Padding="10" VerticalAlignment="Top">
             <TextBlock Foreground="#92400E" TextWrapping="Wrap"
-                       Text="重投影会改变像元网格和空间范围，但不会修改原始影像。连续影像建议双线性或三次卷积；土地分类、掩膜等离散数据必须使用最近邻。"/>
+                       Text="重投影会改变像元网格，不修改原始影像。分类数据请选择最近邻。转换由 GDAL/PROJ 自动选择；跨基准转换可能需要当地参数或格网，转换成功不等于满足测量精度。"/>
         </Border>
 
         <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
             <CheckBox x:Name="LoadResultBox" Content="完成后加载结果" IsChecked="True"
                       VerticalAlignment="Center" Margin="0,0,18,0"/>
-            <Button Content="开始转换" Width="104" Height="32" Click="OnRunClick"
+            <Button x:Name="RunButton" Content="开始转换" Width="104" Height="32" Click="OnRunClick"
                     Background="#2563EB" Foreground="White" BorderThickness="0" Cursor="Hand"/>
             <Button Content="取消" Width="72" Height="32" Click="OnCancelClick" Margin="8,0,0,0"
                     Background="#E5E7EB" Foreground="#334155" BorderThickness="0" Cursor="Hand"/>

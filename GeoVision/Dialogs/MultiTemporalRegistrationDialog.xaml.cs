@@ -10,6 +10,8 @@ using System.Windows.Media.Imaging;
 using GeoVision.Services;
 using Microsoft.Win32;
 using OSGeo.GDAL;
+using GeoVision.Controls;
+using RasterPreview = GeoVision.Services.RasterViewportSource;
 
 namespace GeoVision.Dialogs
 {
@@ -21,6 +23,16 @@ namespace GeoVision.Dialogs
         private PendingPoint? _pendingMovingPoint;
         private RegistrationFitResult? _fit;
         private bool _suppressPointChanges;
+        private readonly RasterViewportDetailController _movingDetails;
+        private readonly RasterViewportDetailController _referenceDetails;
+        private readonly CancellationTokenSource _loadCancellation = new();
+        private bool _closed;
+        private Point? _zoomAnchor;
+        private ScrollViewer? _panning;
+        private ViewportDragGesture? _dragGesture;
+        private MouseButton _gestureButton;
+        private Point _gestureImagePoint;
+        private bool _gestureCapturing;
 
         public ObservableCollection<RegistrationControlPoint> ControlPoints { get; } = [];
         public MultiTemporalRegistrationRequest? Request { get; private set; }
@@ -28,6 +40,20 @@ namespace GeoVision.Dialogs
         public MultiTemporalRegistrationDialog(IReadOnlyList<RasterLayerInfo> rasterLayers)
         {
             InitializeComponent();
+            _movingDetails = new(MovingScroll, MovingScale, MovingDetailImage, MovingDetailStatus);
+            _referenceDetails = new(ReferenceScroll, ReferenceScale, ReferenceDetailImage, ReferenceDetailStatus);
+            Closed += (_, _) =>
+            {
+                _closed = true; _loadCancellation.Cancel();
+                _movingDetails.Dispose(); _referenceDetails.Dispose();
+                ResetViewportGesture();
+            };
+            Deactivated += (_, _) => ResetViewportGesture();
+            PreviewKeyDown += (_, e) =>
+            {
+                if (e.Key == Key.Escape && _panning != null) { ResetViewportGesture(); e.Handled = true; }
+            };
+            RefreshViewportCursors();
             DataContext = this;
             foreach (RasterLayerInfo layer in rasterLayers)
             {
@@ -103,77 +129,51 @@ namespace GeoVision.Dialogs
 
             try
             {
+                ResetViewportGesture();
                 LoadButton.IsEnabled = false;
+                AddPointButton.IsEnabled = false; RunButton.IsEnabled = false;
+                _capturing = false; AddPointButton.Content = "采集控制点"; RefreshViewportCursors();
                 LoadButton.Content = "正在加载…";
-                CaptureStatusText.Text = "正在生成高分辨率预览，请稍候…";
-                Mouse.OverrideCursor = Cursors.Wait;
-                var movingTask = Task.Run(() => LoadPreview(movingPath));
-                var referenceTask = Task.Run(() => LoadPreview(referencePath));
+                CaptureStatusText.Text = "正在生成概览；放大后将按需读取原始像元…";
+                var movingTask = Task.Run(() => LoadPreview(movingPath, _loadCancellation.Token));
+                var referenceTask = Task.Run(() => LoadPreview(referencePath, _loadCancellation.Token));
                 RasterPreview[] previews = await Task.WhenAll(movingTask, referenceTask);
+                if (_closed) return;
                 _moving = previews[0];
                 _reference = previews[1];
                 ApplyPreview(_moving, MovingImage, MovingSurface, MovingOverlay);
                 ApplyPreview(_reference, ReferenceImage, ReferenceSurface, ReferenceOverlay);
+                _movingDetails.SetSource(_moving); _referenceDetails.SetSource(_reference);
+                FitView(true); FitView(false);
 
                 ClearPoints();
                 AddPointButton.IsEnabled = true;
-                CaptureStatusText.Text = "单击“采集控制点”，然后依次点击左侧与右侧的同一地物位置。";
+                CaptureStatusText.Text = "左键/中键拖动，滚轮以鼠标位置缩放。采集模式：单击选点、拖动平移。1:1 为原始像元级。";
                 UpdateCrsWarning();
                 UpdateDefaultOutputPath();
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
+                if (_closed) return;
                 MessageBox.Show(this, $"加载影像失败：\n{ex.Message}", "多时相影像配准",
                     MessageBoxButton.OK, MessageBoxImage.Error);
                 CaptureStatusText.Text = "影像加载失败，请检查文件格式与访问权限。";
             }
             finally
             {
-                Mouse.OverrideCursor = null;
-                LoadButton.Content = "加载双视图";
-                LoadButton.IsEnabled = true;
+                if (!_closed)
+                {
+                    LoadButton.Content = "加载双视图";
+                    LoadButton.IsEnabled = true;
+                    AddPointButton.IsEnabled = _moving != null && _reference != null;
+                    RunButton.IsEnabled = true;
+                }
             }
         }
 
-        private static RasterPreview LoadPreview(string path)
-        {
-            using Dataset dataset = Gdal.Open(path, Access.GA_ReadOnly)
-                ?? throw new InvalidDataException($"GDAL 无法打开影像：{path}");
-            if (dataset.RasterXSize <= 0 || dataset.RasterYSize <= 0 || dataset.RasterCount <= 0)
-                throw new InvalidDataException($"影像没有有效的栅格数据：{path}");
-
-            var geoTransform = new double[6];
-            dataset.GetGeoTransform(geoTransform);
-            if (geoTransform.All(value => Math.Abs(value) < double.Epsilon))
-                throw new InvalidDataException($"影像没有有效的地理仿射变换：{path}");
-
-            const int maxPreviewDimension = 1800;
-            double previewRatio = Math.Min(1d, Math.Min(
-                (double)maxPreviewDimension / dataset.RasterXSize,
-                (double)maxPreviewDimension / dataset.RasterYSize));
-            int previewWidth = Math.Max(1, (int)Math.Round(dataset.RasterXSize * previewRatio));
-            int previewHeight = Math.Max(1, (int)Math.Round(dataset.RasterYSize * previewRatio));
-
-            RasterRendererType rendererType = RasterRenderer.DetermineRendererType(dataset, dataset.RasterCount);
-            int[] bands = RasterRenderer.SelectDisplayBands(dataset, dataset.RasterCount);
-            StretchParameters stretch = RasterRenderer.ComputeDisplayStretchParameters(
-                dataset, bands, rendererType, StretchType.PercentClip);
-            byte[] rgba = RasterRenderer.RenderToRgba(
-                dataset, bands, stretch, rendererType,
-                0, 0, dataset.RasterXSize, dataset.RasterYSize,
-                previewWidth, previewHeight);
-            for (int i = 0; i < rgba.Length; i += 4)
-                (rgba[i], rgba[i + 2]) = (rgba[i + 2], rgba[i]);
-
-            BitmapSource bitmap = BitmapSource.Create(
-                previewWidth, previewHeight, 96, 96, PixelFormats.Bgra32, null,
-                rgba, previewWidth * 4);
-            bitmap.Freeze();
-            return new RasterPreview(
-                path, dataset.RasterXSize, dataset.RasterYSize,
-                previewWidth, previewHeight, geoTransform,
-                dataset.GetProjection() ?? string.Empty, bitmap);
-        }
+        private static RasterPreview LoadPreview(string path, CancellationToken token = default)
+            => RasterViewportSource.Open(path, token);
 
         private static void ApplyPreview(
             RasterPreview preview, Image image, FrameworkElement surface, Canvas overlay)
@@ -206,29 +206,29 @@ namespace GeoVision.Dialogs
 
         private void OnTogglePointCapture(object sender, RoutedEventArgs e)
         {
+            ResetViewportGesture();
             _capturing = !_capturing;
+            RefreshViewportCursors();
             AddPointButton.Content = _capturing ? "停止采集" : "采集控制点";
             CaptureStatusText.Text = _capturing
-                ? "请先在左侧待配准影像点击清晰地物点。"
-                : "控制点采集已暂停。";
+                ? "左侧单击地物点，再到右侧单击同名点；左键拖动只平移，不加点。"
+                : "控制点采集已暂停。左键拖动平移，滚轮缩放。";
             if (!_capturing)
                 CancelPendingPoint();
         }
 
-        private void OnMovingImageClick(object sender, MouseButtonEventArgs e)
+        private void CaptureMovingPoint(Point position)
         {
             if (!_capturing || _moving == null)
                 return;
-            Point position = e.GetPosition(MovingOverlay);
             if (!IsInside(position, _moving))
                 return;
             _pendingMovingPoint = CreatePendingPoint(position, _moving);
             RedrawMarkers();
             CaptureStatusText.Text = "左侧点已记录；请在右侧基准影像点击同一地物位置。";
-            e.Handled = true;
         }
 
-        private void OnReferenceImageClick(object sender, MouseButtonEventArgs e)
+        private void CaptureReferencePoint(Point position)
         {
             if (!_capturing || _reference == null)
                 return;
@@ -237,7 +237,6 @@ namespace GeoVision.Dialogs
                 CaptureStatusText.Text = "请先在左侧待配准影像点击对应地物点。";
                 return;
             }
-            Point position = e.GetPosition(ReferenceOverlay);
             if (!IsInside(position, _reference))
                 return;
             PendingPoint referencePoint = CreatePendingPoint(position, _reference);
@@ -254,7 +253,6 @@ namespace GeoVision.Dialogs
             Recalculate(showErrors: false);
             RedrawMarkers();
             CaptureStatusText.Text = $"已添加第 {ControlPoints.Count} 组控制点；请继续在左侧选取下一点。";
-            e.Handled = true;
         }
 
         private static bool IsInside(Point p, RasterPreview preview)
@@ -440,16 +438,17 @@ namespace GeoVision.Dialogs
             }
         }
 
-        private static void AddMarker(Canvas canvas, double x, double y, string label, Brush brush)
+        private void AddMarker(Canvas canvas, double x, double y, string label, Brush brush)
         {
-            const double radius = 4.5;
-            const double crossHalfLength = 7.5;
+            double inverseScale = 1 / (ReferenceEquals(canvas, MovingOverlay) ? MovingScale.ScaleX : ReferenceScale.ScaleX);
+            double radius = 4.5 * inverseScale;
+            double crossHalfLength = 7.5 * inverseScale;
             var ellipse = new System.Windows.Shapes.Ellipse
             {
                 Width = radius * 2,
                 Height = radius * 2,
                 Stroke = brush,
-                StrokeThickness = 1.4,
+                StrokeThickness = 1.4 * inverseScale,
                 Fill = Brushes.Transparent,
                 IsHitTestVisible = false
             };
@@ -459,12 +458,12 @@ namespace GeoVision.Dialogs
             var horizontal = new System.Windows.Shapes.Line
             {
                 X1 = x - crossHalfLength, X2 = x + crossHalfLength, Y1 = y, Y2 = y,
-                Stroke = brush, StrokeThickness = 1.2, IsHitTestVisible = false
+                Stroke = brush, StrokeThickness = 1.2 * inverseScale, IsHitTestVisible = false
             };
             var vertical = new System.Windows.Shapes.Line
             {
                 X1 = x, X2 = x, Y1 = y - crossHalfLength, Y2 = y + crossHalfLength,
-                Stroke = brush, StrokeThickness = 1.2, IsHitTestVisible = false
+                Stroke = brush, StrokeThickness = 1.2 * inverseScale, IsHitTestVisible = false
             };
             canvas.Children.Add(horizontal);
             canvas.Children.Add(vertical);
@@ -474,25 +473,160 @@ namespace GeoVision.Dialogs
                 Foreground = Brushes.White,
                 Background = brush,
                 FontWeight = FontWeights.Bold,
-                FontSize = 9,
-                Padding = new Thickness(1.5, 0, 1.5, 0),
+                FontSize = 10 * inverseScale,
+                Padding = new Thickness(1.5 * inverseScale, 0, 1.5 * inverseScale, 0),
                 IsHitTestVisible = false
             };
-            Canvas.SetLeft(text, x + 5.5);
-            Canvas.SetTop(text, y - 13);
+            Canvas.SetLeft(text, x + 5.5 * inverseScale);
+            Canvas.SetTop(text, y - 13 * inverseScale);
             canvas.Children.Add(text);
         }
 
         private void OnMovingZoomChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-        {
-            if (MovingScale != null)
-                MovingScale.ScaleX = MovingScale.ScaleY = e.NewValue;
-        }
+            => ChangeZoom(true, e.NewValue);
 
         private void OnReferenceZoomChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+            => ChangeZoom(false, e.NewValue);
+
+        private void ChangeZoom(bool moving, double exponent)
         {
-            if (ReferenceScale != null)
-                ReferenceScale.ScaleX = ReferenceScale.ScaleY = e.NewValue;
+            var preview = moving ? _moving : _reference;
+            if (preview == null || _closed) return;
+            var scroll = moving ? MovingScroll : ReferenceScroll;
+            var scale = moving ? MovingScale : ReferenceScale;
+            var anchor = _zoomAnchor ?? new Point(scroll.ViewportWidth / 2, scroll.ViewportHeight / 2);
+            double localX = (scroll.HorizontalOffset + anchor.X) / scale.ScaleX;
+            double localY = (scroll.VerticalOffset + anchor.Y) / scale.ScaleY;
+            double next = Math.Pow(2, exponent) * preview.RasterWidth / preview.PreviewWidth;
+            scale.ScaleX = scale.ScaleY = next;
+            scroll.UpdateLayout();
+            scroll.ScrollToHorizontalOffset(localX * next - anchor.X);
+            scroll.ScrollToVerticalOffset(localY * next - anchor.Y);
+            (moving ? _movingDetails : _referenceDetails)?.Refresh();
+            RedrawMarkers();
+        }
+
+        private void FitView(bool moving)
+        {
+            var preview = moving ? _moving : _reference;
+            if (preview == null) return;
+            var scroll = moving ? MovingScroll : ReferenceScroll;
+            double zoom = Math.Min(Math.Max(100, scroll.ViewportWidth) / preview.RasterWidth,
+                Math.Max(100, scroll.ViewportHeight) / preview.RasterHeight) * 0.97;
+            var slider = moving ? MovingZoomSlider : ReferenceZoomSlider;
+            slider.Value = Math.Clamp(Math.Log2(zoom), slider.Minimum, slider.Maximum);
+            ChangeZoom(moving, slider.Value);
+            scroll.ScrollToHorizontalOffset(0); scroll.ScrollToVerticalOffset(0);
+        }
+        private void OnMovingFit(object sender, RoutedEventArgs e) => FitView(true);
+        private void OnReferenceFit(object sender, RoutedEventArgs e) => FitView(false);
+        private void OnMovingNative(object sender, RoutedEventArgs e) => MovingZoomSlider.Value = 0;
+        private void OnReferenceNative(object sender, RoutedEventArgs e) => ReferenceZoomSlider.Value = 0;
+
+        private void OnViewportWheel(object sender, MouseWheelEventArgs e)
+        {
+            var scroll = (ScrollViewer)sender;
+            if (IsScrollBarSource(e.OriginalSource) || !HasViewportImage(scroll) || e.Delta == 0) return;
+            ZoomViewport(scroll, e.Delta, e.GetPosition(scroll));
+            e.Handled = true;
+        }
+
+        private void ZoomViewport(ScrollViewer scroll, int delta, Point position)
+        {
+            ResetViewportGesture();
+            var slider = ReferenceEquals(scroll, MovingScroll) ? MovingZoomSlider : ReferenceZoomSlider;
+            _zoomAnchor = position;
+            try { slider.Value = Math.Clamp(slider.Value + delta / 120d * 0.4, slider.Minimum, slider.Maximum); }
+            finally { _zoomAnchor = null; }
+        }
+        private void OnViewportMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton is not (MouseButton.Left or MouseButton.Middle) || IsScrollBarSource(e.OriginalSource)) return;
+            var scroll = (ScrollViewer)sender;
+            Point position = e.GetPosition(scroll);
+            if (!HasViewportImage(scroll) || !IsInViewport(scroll, position)) return;
+            var overlay = ReferenceEquals(scroll, MovingScroll) ? MovingOverlay : ReferenceOverlay;
+            BeginViewportGesture(scroll, e.ChangedButton, position, e.GetPosition(overlay), captureMouse: true);
+            e.Handled = true;
+        }
+        private void OnViewportMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_panning == null) return;
+            bool held = _gestureButton == MouseButton.Left ? e.LeftButton == MouseButtonState.Pressed : e.MiddleButton == MouseButtonState.Pressed;
+            if (!held) { ResetViewportGesture(); return; }
+            UpdateViewportGesture(e.GetPosition(_panning)); e.Handled = true;
+        }
+        private void OnViewportMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_panning == null || e.ChangedButton != _gestureButton) return;
+            EndViewportGesture(e.GetPosition(_panning)); e.Handled = true;
+        }
+
+        private bool HasViewportImage(ScrollViewer scroll)
+            => !_closed && LoadButton.IsEnabled && (ReferenceEquals(scroll, MovingScroll) ? _moving != null : _reference != null);
+
+        private static bool IsInViewport(ScrollViewer scroll, Point point)
+            => point.X >= 0 && point.Y >= 0 && point.X < scroll.ViewportWidth && point.Y < scroll.ViewportHeight;
+
+        private static bool IsScrollBarSource(object source)
+        {
+            for (DependencyObject? current = source as DependencyObject; current != null;)
+            {
+                if (current is System.Windows.Controls.Primitives.ScrollBar) return true;
+                current = current is Visual ? VisualTreeHelper.GetParent(current) : LogicalTreeHelper.GetParent(current);
+            }
+            return false;
+        }
+
+        private void BeginViewportGesture(ScrollViewer scroll, MouseButton button, Point position,
+            Point imagePoint, bool captureMouse)
+        {
+            ResetViewportGesture();
+            _panning = scroll; _gestureButton = button; _gestureImagePoint = imagePoint; _gestureCapturing = _capturing;
+            _dragGesture = new ViewportDragGesture(position, scroll.HorizontalOffset, scroll.VerticalOffset,
+                SystemParameters.MinimumHorizontalDragDistance, SystemParameters.MinimumVerticalDragDistance);
+            if (captureMouse && !scroll.CaptureMouse()) ResetViewportGesture();
+        }
+
+        private void UpdateViewportGesture(Point position)
+        {
+            if (_panning == null || _dragGesture == null) return;
+            var offset = _dragGesture.Move(position);
+            if (!_dragGesture.HasDragged) return;
+            _panning.Cursor = Cursors.ScrollAll;
+            _panning.ScrollToHorizontalOffset(offset.Horizontal);
+            _panning.ScrollToVerticalOffset(offset.Vertical);
+        }
+
+        private void EndViewportGesture(Point position)
+        {
+            if (_panning == null || _dragGesture == null) return;
+            UpdateViewportGesture(position);
+            var scroll = _panning;
+            bool pick = _gestureButton == MouseButton.Left && !_dragGesture.HasDragged &&
+                _gestureCapturing && _capturing && IsInViewport(scroll, position);
+            var imagePoint = _gestureImagePoint;
+            ResetViewportGesture();
+            if (!pick) return;
+            if (ReferenceEquals(scroll, MovingScroll)) CaptureMovingPoint(imagePoint);
+            else CaptureReferencePoint(imagePoint);
+        }
+
+        private void ResetViewportGesture()
+        {
+            var scroll = _panning;
+            _panning = null; _dragGesture = null;
+            if (scroll?.IsMouseCaptured == true) scroll.ReleaseMouseCapture();
+            RefreshViewportCursors();
+        }
+        private void OnViewportLostMouseCapture(object sender, MouseEventArgs e)
+        {
+            if (ReferenceEquals(sender, _panning) && _panning?.IsMouseCaptured != true) ResetViewportGesture();
+        }
+        private void RefreshViewportCursors()
+        {
+            if (MovingScroll != null) MovingScroll.Cursor = _capturing ? Cursors.Cross : Cursors.Hand;
+            if (ReferenceScroll != null) ReferenceScroll.Cursor = _capturing ? Cursors.Cross : Cursors.Hand;
         }
 
         private void OnOutputModeChanged(object sender, SelectionChangedEventArgs e)
@@ -540,6 +674,18 @@ namespace GeoVision.Dialogs
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
+            bool pathsMatch;
+            try
+            {
+                pathsMatch = string.Equals(Path.GetFullPath(MovingPathBox.Text.Trim()), _moving.Path, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(Path.GetFullPath(ReferencePathBox.Text.Trim()), _reference.Path, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { pathsMatch = false; }
+            if (!pathsMatch)
+            {
+                MessageBox.Show(this, "输入路径已更改，请重新加载双视图并采集控制点。", "多时相影像配准");
+                return;
+            }
             if (!Recalculate(showErrors: true) || _fit == null)
                 return;
 
@@ -574,16 +720,6 @@ namespace GeoVision.Dialogs
         }
 
         private void OnCancel(object sender, RoutedEventArgs e) => DialogResult = false;
-
-        private sealed record RasterPreview(
-            string Path,
-            int RasterWidth,
-            int RasterHeight,
-            int PreviewWidth,
-            int PreviewHeight,
-            double[] GeoTransform,
-            string Projection,
-            BitmapSource Bitmap);
 
         private sealed record PendingPoint(
             double PixelX,

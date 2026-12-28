@@ -3,6 +3,7 @@ using System.IO;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,6 +22,7 @@ using Microsoft.Win32;
 using GeoVision.Helpers;
 using GeoVision.Models;
 using GeoVision.Services;
+using VectorFeatureProvider = GeoVision.Providers.VectorFeatureProvider;
 
 namespace GeoVision
 {
@@ -42,6 +44,12 @@ namespace GeoVision
         private DispatcherTimer? _coordTimer;
         private Process? _runningPythonProcess;
         private readonly ObservableCollection<LayerItem> _layerItems = new();
+        // Keep provenance on the layer instance, not on the display provider's
+        // path: analysis tools still need the actual, projected coordinates.
+        private readonly ConditionalWeakTable<ILayer, DisplayProjection> _displayProjections = new();
+        // Only views generated while re-opening this window's projects are ours
+        // to discard. Never remove a VRT/GeoJSON referenced by a legacy project.
+        private readonly HashSet<string> _rebuiltViews = new(StringComparer.OrdinalIgnoreCase);
         private ICollectionView? _layerItemsView;
         private readonly Dictionary<Providers.GdalRasterProvider, Dialogs.BandDisplayDialog> _bandDisplayDialogs = new();
         private string? _currentProjectPath;
@@ -62,6 +70,84 @@ namespace GeoVision
         private double _swipePosition = 0.5;
         private bool _overviewEnabled;
         private bool _cancelRequested;
+        private bool _progressOpen;
+        private LoadSession? _activeLoad;
+        private CancellationTokenSource? _managedOperationCancellation;
+        private bool _syncingMapViews;
+        private bool _usingGpuNavigation;
+
+        // Progress callbacks belong to a particular load; late callbacks cannot
+        // reopen the panel after that load has finished or been cancelled.
+        private sealed class LoadSession : IDisposable
+        {
+            private readonly MainWindow _owner;
+            internal CancellationTokenSource Cancellation { get; } = new();
+            internal CancellationToken Token => Cancellation.Token;
+
+            internal LoadSession(MainWindow owner, string label)
+            {
+                _owner = owner;
+                owner._activeLoad = this;
+                owner._cancelRequested = false;
+                owner.ShowProgress(label);
+            }
+
+            public void Dispose()
+            {
+                if (ReferenceEquals(_owner._activeLoad, this))
+                {
+                    _owner._activeLoad = null;
+                    _owner._cancelRequested = false;
+                    _owner.HideProgress();
+                }
+                Cancellation.Dispose();
+            }
+        }
+
+        private bool IsPythonProcessRunning()
+        {
+            try { return _runningPythonProcess != null && !_runningPythonProcess.HasExited; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        private void RefreshCancelTaskButton()
+        {
+            bool canCancel = _activeLoad != null || _managedOperationCancellation != null || IsPythonProcessRunning();
+            CancelTaskButton.Visibility = _progressOpen && (canCancel || _cancelRequested)
+                ? Visibility.Visible : Visibility.Collapsed;
+            CancelTaskButton.IsEnabled = canCancel && !_cancelRequested;
+            CancelTaskButton.Content = _cancelRequested ? "取消中…"
+                : _activeLoad != null ? "取消加载" : "取消任务";
+            CancelTaskButton.ToolTip = _activeLoad != null
+                ? "取消当前加载和剩余文件；正在读取的数据将在当前读取结束后停止"
+                : "停止当前处理任务";
+        }
+
+        private void ShowCancellingProgress()
+        {
+            ProgressLabel.Text = _activeLoad != null
+                ? "正在取消加载，请等待当前读取结束…" : "正在取消任务…";
+            ProgressBar.IsIndeterminate = true;
+            RefreshCancelTaskButton();
+        }
+
+        private string? GetOperationBlockReason()
+        {
+            if (HasActiveAiTask)
+                return "AI 面板中有任务正在运行，请等待完成或在对应面板点击“取消任务”。";
+            if (_polygonRequest != null)
+                return "正在绘制裁剪多边形，请先确认裁剪或按 Esc 取消。";
+            return !_progressOpen && _activeLoad == null && _managedOperationCancellation == null && !IsPythonProcessRunning()
+                ? null : "已有任务正在运行，请等待完成或先点击取消。";
+        }
+
+        private bool CanStartOperation()
+        {
+            if (GetOperationBlockReason() is not string message) return true;
+            MessageBox.Show(this, message, "GeoVision",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
 
         private void KillRunningPythonProcess()
         {
@@ -73,26 +159,27 @@ namespace GeoVision
                 }
             }
             catch { }
-            finally
-            {
-                _runningPythonProcess?.Dispose();
-            }
+            // The service owns/disposes this Process. Disposing here would race
+            // its pending WaitForExitAsync and redirected stream readers.
             _runningPythonProcess = null;
-            CancelTaskButton.IsEnabled = false;
+            RefreshCancelTaskButton();
         }
 
         public void ShowProgress(string label)
         {
-            _cancelRequested = false;
+            if (_cancelRequested) { ShowCancellingProgress(); return; }
+            _progressOpen = true;
             ProgressLabel.Text = label;
             ProgressBar.IsIndeterminate = true;
             ProgressBar.Value = 0;
             ProgressPanel.Visibility = Visibility.Visible;
-            CancelTaskButton.IsEnabled = _runningPythonProcess != null;
+            RefreshCancelTaskButton();
         }
 
         public void UpdateProgress(string label, int percent)
         {
+            if (!_progressOpen) return;
+            if (_cancelRequested) { ShowCancellingProgress(); return; }
             if (percent < 0)
             {
                 ProgressLabel.Text = label;
@@ -107,27 +194,34 @@ namespace GeoVision
                 ProgressBar.Value = percent;
             }
             ProgressPanel.Visibility = Visibility.Visible;
-            CancelTaskButton.IsEnabled = _runningPythonProcess != null;
+            RefreshCancelTaskButton();
         }
 
         public void HideProgress()
         {
+            _progressOpen = false;
             ProgressPanel.Visibility = Visibility.Collapsed;
             CancelTaskButton.IsEnabled = false;
+            CancelTaskButton.Visibility = Visibility.Collapsed;
         }
 
         private void SetRunningPythonProcess(Process process)
         {
             _runningPythonProcess = process;
-            CancelTaskButton.IsEnabled = true;
+            if (_activeLoad == null) _cancelRequested = false;
+            if (_cancelRequested)
+                KillRunningPythonProcess();
+            RefreshCancelTaskButton();
         }
 
         private void OnCancelTaskClick(object sender, RoutedEventArgs e)
         {
-            if (_runningPythonProcess == null)
+            if (_cancelRequested || (_activeLoad == null && _managedOperationCancellation == null && !IsPythonProcessRunning()))
                 return;
             _cancelRequested = true;
-            ProgressLabel.Text = "正在取消任务...";
+            _activeLoad?.Cancellation.Cancel();
+            _managedOperationCancellation?.Cancel();
+            ShowCancellingProgress();
             KillRunningPythonProcess();
         }
 
@@ -140,6 +234,34 @@ namespace GeoVision
             return true;
         }
 
+        private async Task RunManagedOperationAsync(string label,
+            Func<CancellationToken, IProgress<(int percent, string label)>, Task> run)
+        {
+            using var cancellation = new CancellationTokenSource();
+            _managedOperationCancellation = cancellation;
+            _cancelRequested = false;
+            ShowProgress(label);
+            var progress = new Progress<(int percent, string label)>(value =>
+            {
+                if (ReferenceEquals(_managedOperationCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                    UpdateProgress(value.label, value.percent);
+            });
+            try
+            {
+                await run(cancellation.Token, progress);
+                cancellation.Token.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                if (ReferenceEquals(_managedOperationCancellation, cancellation))
+                {
+                    _managedOperationCancellation = null;
+                    _cancelRequested = false;
+                    HideProgress();
+                }
+            }
+        }
+
         private IProgress<(int percent, string label)> CreateLoadProgress(
             string filePath,
             int fileIndex,
@@ -149,8 +271,11 @@ namespace GeoVision
             int start = (int)Math.Round(fileIndex * 100.0 / totalFiles);
             int end = (int)Math.Round((fileIndex + 1) * 100.0 / totalFiles);
 
+            var session = _activeLoad;
             return new Progress<(int percent, string label)>(p =>
             {
+                if (session != null && (!ReferenceEquals(_activeLoad, session) ||
+                    session.Token.IsCancellationRequested)) return;
                 string label = p.label;
                 if (totalFiles > 1)
                     label = $"{label} ({fileIndex + 1}/{totalFiles})";
@@ -193,6 +318,7 @@ namespace GeoVision
         {
             InitializeComponent();
             InitializeLayerList();
+            _layerItems.CollectionChanged += (_,_) => RefreshAiInputs();
             InitializeMap();
             LoadRecentProjects();
             RefreshRecentProjectsMenu();
@@ -201,7 +327,11 @@ namespace GeoVision
             Closed += (_, _) =>
             {
                 _coordTimer?.Stop();
+                _activeLoad?.Cancellation.Cancel();
+                _managedOperationCancellation?.Cancel();
+                CancelPolygonClip();
                 KillRunningPythonProcess();
+                foreach (string path in _rebuiltViews.ToArray()) ReleaseRebuiltView(path);
             };
         }
 
@@ -231,13 +361,26 @@ namespace GeoVision
             MapControl.UseFling = true;
             MapControl.Map = map;
             map.Navigator.FetchRequested += (_, _) =>
+            {
+                SyncGpuViewFromMap();
+                RenderPolygonClip();
+                RenderAiScope();
                 Dispatcher.BeginInvoke(new Action(UpdateOverviewViewport));
+            };
             MapControl.PreviewMouseLeftButtonDown += OnMapClick;
             GpuRasterMap.PreviewMouseLeftButtonDown += OnClipSelectionMouseDown;
             GpuRasterMap.PreviewMouseMove += OnClipSelectionMouseMove;
             GpuRasterMap.PreviewMouseLeftButtonUp += OnClipSelectionMouseUp;
             GpuRasterMap.PreviewMouseLeftButtonDown += OnMapClick;
-            GpuRasterMap.ViewportChanged += (_, _) => UpdateOverviewViewport();
+            GpuRasterMap.ViewportChanged += (_, _) =>
+            {
+                if (GpuRasterMap.HasVisibleContent) SyncMapViewFromGpu();
+                RenderPolygonClip();
+                RenderAiScope();
+                UpdateOverviewViewport();
+            };
+            GpuRasterMap.ContentVisibilityChanged += (_, _) => RefreshMapComposition();
+            RefreshMapComposition();
 
             var overviewMap = new Map { CRS = "EPSG:3857" };
             overviewMap.Widgets.Clear();
@@ -247,6 +390,52 @@ namespace GeoVision
             _coordTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
             _coordTimer.Tick += OnCoordTimerTick;
             _coordTimer.Start();
+        }
+
+        private void RefreshMapComposition()
+        {
+            bool useGpu = GpuRasterMap.HasVisibleContent;
+            if (useGpu && !_usingGpuNavigation && MapControl.Map?.Layers.Any(l => l.Enabled) == true)
+                SyncGpuViewFromMap();
+            else if (!useGpu && _usingGpuNavigation)
+                SyncMapViewFromGpu();
+            _usingGpuNavigation = useGpu;
+            if (MapControl.Map is { } map)
+                map.BackColor = useGpu ? new Mapsui.Styles.Color(0, 0, 0, 0) : Mapsui.Styles.Color.White;
+            // The vector canvas is above the raster canvas, but mouse gestures
+            // go to the active navigation owner. Both share one viewport.
+            MapControl.IsHitTestVisible = !useGpu;
+            if (useGpu) SyncMapViewFromGpu();
+            MapControl.Refresh();
+        }
+
+        private void SyncMapViewFromGpu()
+        {
+            if (_syncingMapViews || MapControl.Map is not { } map) return;
+            var view = map.Navigator.Viewport;
+            if (view.Width <= 0 || view.Height <= 0) return;
+            if (view.CenterX == GpuRasterMap.CenterX && view.CenterY == GpuRasterMap.CenterY &&
+                view.Resolution == GpuRasterMap.Resolution && view.Rotation == 0) return;
+            try
+            {
+                _syncingMapViews = true;
+                map.Navigator.SetViewport(view with { CenterX = GpuRasterMap.CenterX,
+                    CenterY = GpuRasterMap.CenterY, Resolution = GpuRasterMap.Resolution, Rotation = 0 }, 0);
+            }
+            finally { _syncingMapViews = false; }
+        }
+
+        private void SyncGpuViewFromMap()
+        {
+            if (_syncingMapViews || !GpuRasterMap.HasRasterLayers || MapControl.Map is not { } map) return;
+            var view = map.Navigator.Viewport;
+            if (view.Width <= 0 || view.Height <= 0) return;
+            try
+            {
+                _syncingMapViews = true;
+                GpuRasterMap.SetViewport(view.CenterX, view.CenterY, view.Resolution);
+            }
+            finally { _syncingMapViews = false; }
         }
 
         private void OnOverviewToggleClick(object sender, RoutedEventArgs e)
@@ -369,7 +558,7 @@ namespace GeoVision
                 return;
             }
 
-            MRect? mainExtent = GpuRasterMap.HasRasterLayers
+            MRect? mainExtent = GpuRasterMap.HasVisibleContent
                 ? GpuRasterMap.ViewExtent
                 : MapControl.Map?.Navigator.Viewport.ToExtent();
             if (mainExtent == null ||
@@ -431,7 +620,7 @@ namespace GeoVision
 
         private void NavigateMainMapTo(MPoint world)
         {
-            if (GpuRasterMap.HasRasterLayers)
+            if (GpuRasterMap.HasVisibleContent)
                 GpuRasterMap.CenterOn(world);
             else
                 MapControl.Map?.Navigator.CenterOn(world, 0);
@@ -465,7 +654,7 @@ namespace GeoVision
 
             double worldX;
             double worldY;
-            if (GpuRasterMap.HasRasterLayers)
+            if (GpuRasterMap.HasVisibleContent)
             {
                 var world = GpuRasterMap.ScreenToWorld(relX / dpi, relY / dpi);
                 if (!GpuRasterMap.ContainsVisibleRasterData(world))
@@ -503,6 +692,7 @@ namespace GeoVision
 
         private void OnIdentifyClick(object sender, RoutedEventArgs e)
         {
+            if (_polygonRequest != null) CancelPolygonClip();
             if (IdentifyBtn.IsChecked != true)
             {
                 PanBtn.IsChecked = true;
@@ -519,6 +709,7 @@ namespace GeoVision
 
         private void OnPanClick(object sender, RoutedEventArgs e)
         {
+            if (_polygonRequest != null) CancelPolygonClip();
             PanBtn.IsChecked = true;
             if (IdentifyBtn.IsChecked == true)
             {
@@ -546,6 +737,8 @@ namespace GeoVision
                 StopRasterSwipe();
                 return;
             }
+
+            if (_polygonRequest != null) CancelPolygonClip();
 
             var options = _layerItems
                 .Where(item => item.Layer != null)
@@ -662,7 +855,7 @@ namespace GeoVision
             var map = MapControl.Map;
             if (map == null) return;
 
-            MPoint world = GpuRasterMap.HasRasterLayers
+            MPoint world = GpuRasterMap.HasVisibleContent
                 ? GpuRasterMap.ScreenToWorld(e.GetPosition(GpuRasterMap).X, e.GetPosition(GpuRasterMap).Y)
                 : map.Navigator.Viewport.ScreenToWorld(pos.X, pos.Y);
             double geoX = world.X;
@@ -735,7 +928,7 @@ namespace GeoVision
             if (!(mode == "Top" && results.Count > 0) && layers != null)
             {
                 double tolerance = Math.Max(
-                    GpuRasterMap.HasRasterLayers ? GpuRasterMap.Resolution : (MapControl.Map?.Navigator.Viewport.Resolution ?? 1),
+                    GpuRasterMap.HasVisibleContent ? GpuRasterMap.Resolution : (MapControl.Map?.Navigator.Viewport.Resolution ?? 1),
                     1) * 8;
                 var identifyBox = new MRect(
                     geoX - tolerance, geoY - tolerance,
@@ -771,6 +964,20 @@ namespace GeoVision
 
                         if (mode == "Top" && highlightFeature != null) break;
                     }
+                    else if (GetVectorProvider(layer) is { } kml)
+                    {
+                        double kmlTolerance = Math.Max(GpuRasterMap.HasVisibleContent ? GpuRasterMap.Resolution :
+                            (MapControl.Map?.Navigator.Viewport.Resolution ?? 1), 1e-12) * 8;
+                        var box = new MRect(geoX - kmlTolerance, geoY - kmlTolerance,
+                            geoX + kmlTolerance, geoY + kmlTolerance);
+                        var feature = FindBestVectorFeature(kml.GetFeaturesInView(box), geoX, geoY, kmlTolerance);
+                        if (feature != null)
+                        {
+                            results.Add((layer.Name, feature.Fields.Select(field => $"{field}: {feature[field]}").ToList()));
+                            highlightFeature ??= feature;
+                            if (mode == "Top") break;
+                        }
+                    }
                 }
             }
 
@@ -789,12 +996,16 @@ namespace GeoVision
             double geoX,
             double geoY,
             double tolerance)
+            => FindBestVectorFeature(provider.GetFeaturesInView(identifyBox, 200), geoX, geoY, tolerance);
+
+        private static IFeature? FindBestVectorFeature(IEnumerable<IFeature> features,
+            double geoX, double geoY, double tolerance)
         {
             IFeature? bestFeature = null;
             double bestScore = double.MaxValue;
             var point = new NetTopologySuite.Geometries.Point(geoX, geoY);
 
-            foreach (var feature in provider.GetFeaturesInView(identifyBox, 200))
+            foreach (var feature in features)
             {
                 double? score = GetVectorHitScore(feature, point, tolerance);
                 if (score == null || score.Value >= bestScore) continue;
@@ -815,11 +1026,7 @@ namespace GeoVision
                 geometryFeature.Geometry != null)
             {
                 var geometry = geometryFeature.Geometry;
-                if (geometry.Contains(point) || geometry.Covers(point))
-                    return 0;
-
-                double distance = geometry.Distance(point);
-                return distance <= tolerance ? distance : null;
+                return GetGeometryHitScore(geometry, point, tolerance);
             }
 
             var extent = feature.Extent;
@@ -832,6 +1039,33 @@ namespace GeoVision
                 point.Y > extent.MaxY ? point.Y - extent.MaxY : 0;
             double distanceToExtent = Math.Sqrt(dx * dx + dy * dy);
             return distanceToExtent <= tolerance ? distanceToExtent : null;
+        }
+
+        private static double? GetGeometryHitScore(NetTopologySuite.Geometries.Geometry geometry,
+            NetTopologySuite.Geometries.Point point, double tolerance)
+        {
+            if (geometry is NetTopologySuite.Geometries.GeometryCollection collection)
+            {
+                double? best = null;
+                for (int i = 0; i < collection.NumGeometries; i++)
+                {
+                    double? score = GetGeometryHitScore(collection.GetGeometryN(i), point, tolerance);
+                    if (score == 0) return 0;
+                    if (score.HasValue && (!best.HasValue || score < best)) best = score;
+                }
+                return best;
+            }
+            try
+            {
+                if (geometry.Contains(point) || geometry.Covers(point)) return 0;
+                double distance = geometry.Distance(point);
+                return distance <= tolerance ? distance : null;
+            }
+            catch (NetTopologySuite.Geometries.TopologyException)
+            {
+                // Invalid input boundaries must not crash the identify tool.
+                return null;
+            }
         }
 
         private static List<string> GetVectorAttributeValues(
@@ -919,6 +1153,7 @@ namespace GeoVision
 
         private void OnFileNew(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             try
             {
                 if (!PromptToSaveCurrentProject("新建项目"))
@@ -935,6 +1170,8 @@ namespace GeoVision
 
         private void ClearAllLayers()
         {
+            ResetAiDock();
+            CancelPolygonClip();
             if (GpuRasterMap.IsSwipeActive)
                 StopRasterSwipe();
 
@@ -1001,6 +1238,7 @@ namespace GeoVision
 
         private async void OnVectorReprojection(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dialog = new Dialogs.VectorReprojectionDialog(GetLoadedVectorLayerInfos())
             {
                 Owner = this
@@ -1010,13 +1248,14 @@ namespace GeoVision
 
             try
             {
-                ShowProgress("正在重投影矢量图层...");
-                var progress = new Progress<(int percent, string label)>(value =>
-                    UpdateProgress(value.label, value.percent));
-                await Services.VectorReprojectionService.RunAsync(dialog.Request, progress);
-                UpdateProgress("矢量重投影完成，正在加载结果...", 100);
-                LoadFilesAsync([dialog.Request.OutputPath]);
+                await RunManagedOperationAsync("正在重投影矢量图层...",
+                    (token, progress) => Services.VectorReprojectionService.RunAsync(dialog.Request, progress, token));
+                if (Path.GetExtension(dialog.Request.OutputPath).Equals(".gpkg", StringComparison.OrdinalIgnoreCase))
+                    MessageBox.Show(this, $"GeoPackage 已保存：\n{dialog.Request.OutputPath}\n\n当前地图暂不直接加载 GeoPackage，可在支持该格式的 GIS 软件中打开。", "矢量重投影");
+                else
+                    LoadFilesAsync([dialog.Request.OutputPath]);
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 HideProgress();
@@ -1027,6 +1266,7 @@ namespace GeoVision
 
         private async void OnDefineProjection(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dialog = new Dialogs.RasterDefineProjectionDialog(GetLoadedRasterLayerInfos())
             {
                 Owner = this
@@ -1036,10 +1276,9 @@ namespace GeoVision
 
             try
             {
-                ShowProgress("正在定义投影...");
-                var progress = new Progress<int>(percent =>
-                    UpdateProgress("正在定义投影...", percent));
-                await Services.RasterDefineProjectionService.RunAsync(dialog.Request, progress);
+                await RunManagedOperationAsync("正在定义投影...", (token, progress) =>
+                    Services.RasterDefineProjectionService.RunAsync(dialog.Request,
+                        new InlineProgress<int>(percent => progress.Report((percent, "正在定义投影..."))), token));
 
                 if (dialog.Request.LoadResult)
                 {
@@ -1060,6 +1299,7 @@ namespace GeoVision
                         MessageBoxImage.Information);
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 HideProgress();
@@ -1074,6 +1314,7 @@ namespace GeoVision
 
         private async void OnRasterReprojection(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dialog = new Dialogs.RasterReprojectionDialog(GetLoadedRasterLayerInfos())
             {
                 Owner = this
@@ -1083,16 +1324,9 @@ namespace GeoVision
 
             try
             {
-                KillRunningPythonProcess();
-                ShowProgress("投影转换中...");
-                var progress = new Progress<int>(percent =>
-                    UpdateProgress("投影转换中...", percent));
-                await Services.RasterReprojectionService.RunAsync(
-                    dialog.Request,
-                    process => SetRunningPythonProcess(process),
-                    progress);
-                _runningPythonProcess = null;
-
+                await RunManagedOperationAsync("投影转换中...", (token, progress) =>
+                    Services.RasterReprojectionService.RunAsync(dialog.Request, null,
+                        new InlineProgress<int>(percent => progress.Report((percent, "投影转换中..."))), token));
                 if (dialog.Request.LoadResult)
                 {
                     UpdateProgress("投影转换完成，正在加载结果...", 100);
@@ -1109,10 +1343,9 @@ namespace GeoVision
                         MessageBoxImage.Information);
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                _runningPythonProcess = null;
-                if (ConsumeCancellation()) return;
                 HideProgress();
                 MessageBox.Show(
                     this,
@@ -1125,6 +1358,7 @@ namespace GeoVision
 
         private async void OnMultiTemporalRegistration(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dialog = new Dialogs.MultiTemporalRegistrationDialog(GetLoadedRasterLayerInfos())
             {
                 Owner = this
@@ -1143,7 +1377,7 @@ namespace GeoVision
                     process => SetRunningPythonProcess(process),
                     progress);
                 _runningPythonProcess = null;
-
+                if (ConsumeCancellation()) return;
                 if (dialog.Request.LoadResult)
                 {
                     UpdateProgress("配准完成，正在加载结果...", 100);
@@ -1176,6 +1410,7 @@ namespace GeoVision
 
         private async void OnRasterMosaic(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dialog = new Dialogs.RasterMosaicDialog(GetLoadedRasterLayerInfos())
             {
                 Owner = this
@@ -1194,7 +1429,7 @@ namespace GeoVision
                     process => SetRunningPythonProcess(process),
                     progress);
                 _runningPythonProcess = null;
-
+                if (ConsumeCancellation()) return;
                 if (dialog.Request.LoadResult)
                 {
                     UpdateProgress("拼接完成，正在加载结果...", 100);
@@ -1219,6 +1454,7 @@ namespace GeoVision
 
         private async void OnRegistration(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var rasterLayers = GetLoadedRasterLayerInfos();
             var dlg = new Dialogs.RegistrationDialog(rasterLayers) { Owner = this };
             if (dlg.ShowDialog() != true || dlg.Request == null)
@@ -1230,6 +1466,8 @@ namespace GeoVision
                 ShowProgress("影像配准中...");
                 await Dialogs.RegistrationDialog.RunRegistrationAsync(dlg.Request,
                     p => SetRunningPythonProcess(p));
+                _runningPythonProcess = null;
+                if (ConsumeCancellation()) return;
                 if (dlg.Request.LoadAfterRegistration)
                 {
                     UpdateProgress("配准完成，正在加载结果...", 100);
@@ -1245,6 +1483,7 @@ namespace GeoVision
             }
             catch (Exception ex)
             {
+                _runningPythonProcess = null;
                 if (ConsumeCancellation()) return;
                 HideProgress();
                 MessageBox.Show($"影像配准失败: {ex.Message}", "错误",
@@ -1254,6 +1493,7 @@ namespace GeoVision
 
         private async void OnBatchRegistration(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dlg = new Dialogs.BatchRegistrationDialog(GetLoadedRasterLayerInfos()) { Owner = this };
             if (dlg.ShowDialog() != true || dlg.Requests.Count == 0)
                 return;
@@ -1283,6 +1523,7 @@ namespace GeoVision
                             p => SetRunningPythonProcess(p),
                             taskProgress);
                         _runningPythonProcess = null;
+                        if (ConsumeCancellation()) return;
                         completed++;
                         taskProgress.Report(100);
 
@@ -1357,21 +1598,36 @@ namespace GeoVision
 
         private async void OnImageFusion(object sender, RoutedEventArgs e)
         {
+            await RunImageFusionAsync(Dialogs.FusionBackend.Original);
+        }
+
+        private async void OnP15ImageFusion(object sender, RoutedEventArgs e)
+        {
+            await RunImageFusionAsync(Dialogs.FusionBackend.P15Control);
+        }
+
+        private async Task RunImageFusionAsync(Dialogs.FusionBackend backend)
+        {
+            if (!CanStartOperation()) return;
             var rasterLayers = GetLoadedRasterLayerInfos();
-            var dlg = new Dialogs.FusionDialog(rasterLayers) { Owner = this };
+            var dlg = new Dialogs.FusionDialog(rasterLayers, backend) { Owner = this };
             if (dlg.ShowDialog() != true || dlg.Request == null)
                 return;
+
+            string operation = Dialogs.FusionDialog.GetMethodName(dlg.Request.Backend) + "融合";
 
             try
             {
                 KillRunningPythonProcess();
-                UpdateProgress("影像融合中...", 0);
+                ShowProgress($"{operation}中...");
+                UpdateProgress($"{operation}中...", 0);
                 var progress = new Progress<int>(percent =>
-                    UpdateProgress("影像融合中...", percent));
+                    UpdateProgress($"{operation}中...", percent));
                 await Dialogs.FusionDialog.RunInferenceAsync(dlg.Request,
                     p => SetRunningPythonProcess(p),
                     progress);
                 _runningPythonProcess = null;
+                if (ConsumeCancellation()) return;
                 if (dlg.Request.LoadAfterFusion)
                 {
                     UpdateProgress("融合完成，正在加载结果...", 100);
@@ -1390,13 +1646,14 @@ namespace GeoVision
                 _runningPythonProcess = null;
                 if (ConsumeCancellation()) return;
                 HideProgress();
-                MessageBox.Show($"影像融合失败: {ex.Message}", "错误",
+                MessageBox.Show($"{operation}失败: {ex.Message}", "错误",
                     MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
         private async void OnBatchImageFusion(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dlg = new Dialogs.BatchFusionDialog(GetLoadedRasterLayerInfos()) { Owner = this };
             if (dlg.ShowDialog() != true || dlg.Requests.Count == 0)
                 return;
@@ -1426,7 +1683,7 @@ namespace GeoVision
                     p => SetRunningPythonProcess(p),
                     batchProgress);
                 _runningPythonProcess = null;
-
+                if (ConsumeCancellation()) return;
                 attempted = result.AttemptedCount;
                 completed = result.CompletedTaskIndices.Count;
                 foreach (int index in result.CompletedTaskIndices)
@@ -1499,8 +1756,9 @@ namespace GeoVision
                 MessageBoxImage.Information);
         }
 
-        private void OnBandCalculator(object sender, RoutedEventArgs e)
+        private async void OnBandCalculator(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var rasters = new List<(string Name, string FilePath, int Bands)>();
             foreach (var (layer, rp) in RasterLayerItems())
             {
@@ -1518,44 +1776,25 @@ namespace GeoVision
             if (dlg.ShowDialog() != true || string.IsNullOrEmpty(dlg.SourcePath))
                 return;
 
-            // Computation on background thread, dialog already closed
-            var progress = new Progress<(int percent, string label)>(p =>
-            {
-                if (p.percent < 0)
-                    ShowProgress(p.label);
-                else
-                    UpdateProgress(p.label, p.percent);
-            });
             string srcPath = dlg.SourcePath, formula = dlg.Formula, outName = dlg.ResultLayerName!;
             int bands = dlg.BandCount;
-
-            ShowProgress("波段计算中...");
-            _ = Task.Run(() =>
+            string? outPath = null;
+            try
             {
-                try
-                {
-                    string outPath = Dialogs.BandCalcDialog.ComputeBandMath(
-                        srcPath, formula, bands, outName, progress);
-                    Dispatcher.Invoke(() =>
-                    {
-                        UpdateProgress("计算完成，正在加载结果...", 100);
-                        LoadFilesAsync(new[] { outPath });
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Dispatcher.Invoke(() =>
-                    {
-                        HideProgress();
-                        MessageBox.Show($"计算失败: {ex.Message}", "错误",
-                            MessageBoxButton.OK, MessageBoxImage.Error);
-                    });
-                }
-            });
+                await RunManagedOperationAsync("正在分块计算...", (token, progress) => Task.Run(() =>
+                    outPath = Dialogs.BandCalcDialog.ComputeBandMath(srcPath, formula, bands, outName, progress, token), token));
+                if (outPath != null) LoadFilesAsync([outPath]);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"计算失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         private async void OnRasterClip(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var rasters = GetLoadedRasterLayerInfos();
             if (rasters.Count == 0)
             {
@@ -1574,6 +1813,11 @@ namespace GeoVision
             if (dialog.ShowDialog() != true || dialog.Request == null)
                 return;
 
+            if (dialog.Request.Mode == Dialogs.RasterClipMode.Polygon)
+            {
+                BeginPolygonClip(dialog.Request);
+                return;
+            }
             if (dialog.Request.Mode == Dialogs.RasterClipMode.Rectangle)
             {
                 BeginRectangleClip(dialog.Request);
@@ -1595,6 +1839,7 @@ namespace GeoVision
 
         private void BeginRectangleClip(Dialogs.RasterClipRequest request)
         {
+            CancelPolygonClip();
             _pendingRectangleClip = request;
             _clipSelectionActive = true;
             _clipAdjustmentActive = false;
@@ -1622,6 +1867,16 @@ namespace GeoVision
 
         private void OnClipSelectionKeyDown(object sender, KeyEventArgs e)
         {
+            if (AiDock.IsKeyboardFocusWithin) return;
+            if (_polygonRequest != null)
+            {
+                if (e.Key == Key.Escape) { CancelPolygonClip(); e.Handled = true; }
+                else if (Keyboard.FocusedElement is not TextBoxBase && (e.Key is Key.Back or Key.Delete))
+                { OnPolygonUndo(sender, e); e.Handled = true; }
+                else if (Keyboard.FocusedElement is not TextBoxBase && e.Key == Key.Enter)
+                { FinishPolygonClip(); e.Handled = true; }
+                return;
+            }
             if (e.Key != Key.Escape)
                 return;
 
@@ -1837,7 +2092,7 @@ namespace GeoVision
             ClipSelectionActions.Visibility = visibility;
         }
 
-        private async Task ExecuteRasterClipAsync(Dialogs.RasterClipRequest request, MRect? bounds)
+        private async Task ExecuteRasterClipAsync(Dialogs.RasterClipRequest request, MRect? bounds, string? drawnCutline = null)
         {
             if (string.Equals(
                 Path.GetFullPath(request.RasterPath),
@@ -1852,21 +2107,33 @@ namespace GeoVision
             string? cutlinePath = null;
             try
             {
-                ShowProgress("正在裁剪影像...");
-                if (request.Mode == Dialogs.RasterClipMode.VectorBoundary)
+                if (request.Mode == Dialogs.RasterClipMode.RasterBoundary)
                 {
-                    cutlinePath = CreateCutlineJson(request.VectorPath!);
-                    await RasterClipService.RunCutlineAsync(
-                        request.RasterPath,
-                        request.OutputPath,
-                        cutlinePath);
+                    await RunManagedOperationAsync("正在按参考栅格边界裁剪...", (token, progress) =>
+                        RasterClipService.RunRasterBoundaryAsync(request.RasterPath, request.OutputPath,
+                            request.ReferenceRasterPath ?? throw new InvalidOperationException("缺少参考栅格。"),
+                            request.ReferenceValidOnly,
+                            new InlineProgress<int>(percent => progress.Report((percent, "正在按参考栅格边界裁剪..."))), token));
+                }
+                else if (request.Mode is Dialogs.RasterClipMode.VectorBoundary or Dialogs.RasterClipMode.Polygon)
+                {
+                    if (request.Mode == Dialogs.RasterClipMode.Polygon)
+                    {
+                        if (drawnCutline == null) throw new InvalidOperationException("缺少自绘多边形边界。");
+                        cutlinePath = Path.Combine(Path.GetTempPath(), $"GeoVision_cutline_{Guid.NewGuid():N}.json");
+                        File.WriteAllText(cutlinePath, drawnCutline);
+                    }
+                    else cutlinePath = CreateCutlineJson(request.VectorPath!);
+                    await RunManagedOperationAsync("正在分块裁剪...", (token, progress) =>
+                        RasterClipService.RunCutlineAsync(request.RasterPath, request.OutputPath, cutlinePath,
+                            new InlineProgress<int>(percent => progress.Report((percent, "正在分块裁剪..."))), token));
                 }
                 else
                 {
-                    await RasterClipService.RunExtentAsync(
-                        request.RasterPath,
-                        request.OutputPath,
-                        bounds ?? throw new InvalidOperationException("缺少裁剪范围。"));
+                    await RunManagedOperationAsync("正在分块裁剪...", (token, progress) =>
+                        RasterClipService.RunExtentAsync(request.RasterPath, request.OutputPath,
+                            bounds ?? throw new InvalidOperationException("缺少裁剪范围。"),
+                            new InlineProgress<int>(percent => progress.Report((percent, "正在分块裁剪..."))), token));
                 }
 
                 if (request.LoadResult)
@@ -1881,6 +2148,7 @@ namespace GeoVision
                         MessageBoxButton.OK, MessageBoxImage.Information);
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 HideProgress();
@@ -1898,6 +2166,18 @@ namespace GeoVision
 
         private string CreateCutlineJson(string vectorPath)
         {
+            var kml = _layerItems.Select(item => GetVectorProvider(item.Layer)).FirstOrDefault(provider =>
+                provider != null && string.Equals(provider.FilePath, vectorPath, StringComparison.OrdinalIgnoreCase));
+            if (kml != null)
+            {
+                var polygons = new List<object>();
+                foreach (var record in kml.Records)
+                    if (record.Feature.Geometry is { } geometry) AppendPolygonGeometries(geometry, polygons);
+                if (polygons.Count == 0) throw new InvalidOperationException("选定矢量图层中没有面或多面要素。");
+                string kmlCutline = Path.Combine(Path.GetTempPath(), $"GeoVision_cutline_{Guid.NewGuid():N}.json");
+                File.WriteAllText(kmlCutline, JsonSerializer.Serialize(new { crs = kml.CRS, geometries = polygons }));
+                return kmlCutline;
+            }
             var provider = _layerItems
                 .Select(item => GetShapeProvider(item.Layer))
                 .FirstOrDefault(item => item != null &&
@@ -1925,6 +2205,8 @@ namespace GeoVision
 
         private static Dialogs.VectorClipLayerInfo? CreateVectorClipLayerInfo(LayerItem item)
         {
+            if (GetVectorProvider(item.Layer) is { } kml)
+                return new Dialogs.VectorClipLayerInfo(item.Name, kml.FilePath, kml.CRS);
             if (GetShapeProvider(item.Layer) is { } shapeProvider)
             {
                 return new Dialogs.VectorClipLayerInfo(
@@ -2127,10 +2409,15 @@ namespace GeoVision
             }
         }
 
-        private void OnWindowClosing(object? sender, CancelEventArgs e)
+        private async void OnWindowClosing(object? sender, CancelEventArgs e)
         {
-            if (!PromptToSaveCurrentProject("退出 GeoVision"))
-                e.Cancel = true;
+            if (_aiExitReady) return;
+            if (_waitingForAiExit || !PromptToSaveCurrentProject("退出 GeoVision")) { e.Cancel=true; return; }
+            if (!HasActiveAiTask) return;
+            e.Cancel=true; _waitingForAiExit=true; IsEnabled=false;
+            await Task.WhenAll(_aiPanes.Values.Select(p=>p.StopAsync()));
+            _aiExitReady=true;
+            _ = Dispatcher.BeginInvoke(new Action(Close));
         }
 
         private bool HasProjectContent()
@@ -2194,6 +2481,7 @@ namespace GeoVision
 
         private async void OnOpenFileClick(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             string? projectPath = (sender as FrameworkElement)?.Tag as string;
             if (string.IsNullOrWhiteSpace(projectPath))
             {
@@ -2227,9 +2515,8 @@ namespace GeoVision
             Models.ProjectFile project;
             try
             {
-                var json = File.ReadAllText(projectPath);
-                project = JsonSerializer.Deserialize<Models.ProjectFile>(json)
-                    ?? new Models.ProjectFile();
+                project = ReadProjectFile(projectPath);
+                if (!LocateMissingProjectLayers(project)) return;
             }
             catch (Exception ex)
             {
@@ -2238,70 +2525,127 @@ namespace GeoVision
                 return;
             }
 
-            string projectDirectory = Path.GetDirectoryName(projectPath)!;
+            if (await RestoreProjectAsync(project))
+                _currentProjectPath = projectPath;
+            if (HasProjectContent()) AddRecentProject(projectPath);
+        }
+
+        private static Models.ProjectFile ReadProjectFile(string projectPath)
+        {
+            var project = JsonSerializer.Deserialize<Models.ProjectFile>(File.ReadAllText(projectPath))
+                ?? throw new InvalidDataException("工程内容为空。");
+            if (project.Layers == null || project.Layers.Any(entry => entry == null))
+                throw new InvalidDataException("工程图层列表无效。");
+            string projectDirectory = Path.GetDirectoryName(Path.GetFullPath(projectPath))!;
+            if (project.MapCrs != null) project.MapCrs = ProjectStorage.ValidateCrs(project.MapCrs);
             foreach (var entry in project.Layers)
-                entry.FilePath = ResolveProjectLayerPath(projectDirectory, entry.FilePath);
-
-            // Validate file paths exist
-            var missing = project.Layers
-                .Where(e => !File.Exists(e.FilePath))
-                .Select(e => e.FilePath).ToList();
-            if (missing.Count > 0)
             {
-                var msg = $"以下文件不存在:\n{string.Join("\n", missing)}\n\n是否继续加载其余图层?";
-                if (MessageBox.Show(msg, "GeoVision", MessageBoxButton.YesNo, MessageBoxImage.Warning)
-                    != MessageBoxResult.Yes)
-                    return;
+                entry.FilePath = ResolveProjectLayerPath(projectDirectory, entry.FilePath);
+                if (entry.DisplayCrs != null) entry.DisplayCrs = ProjectStorage.ValidateCrs(entry.DisplayCrs);
+                ProjectStorage.ResolveDisplaySource(entry);
             }
+            return project;
+        }
 
+        private bool LocateMissingProjectLayers(Models.ProjectFile project)
+        {
+            foreach (var group in project.Layers.Where(e => !File.Exists(e.FilePath))
+                         .GroupBy(e => e.FilePath, StringComparer.OrdinalIgnoreCase))
+            {
+                var entry = group.First();
+                var action = MessageBox.Show(this,
+                    $"找不到图层“{entry.Name}”的文件：\n{group.Key}\n\n是否重新定位原始数据？\n" +
+                    "“是”选择文件，“否”跳过该图层，“取消”停止打开工程。",
+                    "重新定位图层", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+                if (action == MessageBoxResult.Cancel) return false;
+                if (action == MessageBoxResult.No) continue;
+                var picker = new OpenFileDialog
+                {
+                    Title = $"重新定位：{entry.Name}",
+                    Filter = entry.Type switch
+                    {
+                        "raster" => "栅格影像|*.tif;*.tiff;*.vrt",
+                        "vector" => "矢量数据|*.shp;*.geojson;*.json;*.kml",
+                        _ => DataLoader.GetFilter()
+                    },
+                    CheckFileExists = true
+                };
+                if (picker.ShowDialog(this) != true) return false;
+                if (!DataLoader.IsSupported(picker.FileName) ||
+                    (entry.Type is "raster" or "vector" && (entry.Type == "raster") != IsRasterPath(picker.FileName)))
+                {
+                    MessageBox.Show(this, "请选择与原图层类型相同的栅格或矢量文件。", "重新定位图层",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
+                foreach (var item in group)
+                {
+                    item.FilePath = picker.FileName;
+                    ProjectStorage.ResolveDisplaySource(item);
+                }
+            }
+            return project.Layers.Count == 0 || project.Layers.Any(e => File.Exists(e.FilePath));
+        }
+
+        private async Task<bool> RestoreProjectAsync(Models.ProjectFile project)
+        {
             // Clear existing layers
             ClearAllLayers();
             _currentProjectPath = null;
+            if (project.MapCrs != null)
+            {
+                _mapCrs = project.MapCrs;
+                if (MapControl.Map != null) MapControl.Map.CRS = _mapCrs;
+            }
 
             // Load layers in saved order
             var existing = project.Layers.Where(e => File.Exists(e.FilePath)).ToList();
-            ShowProgress("正在加载项目...");
+            using var load = new LoadSession(this, "正在加载项目...");
+            await Dispatcher.Yield(DispatcherPriority.Render);
             int projectLoadIndex = 0;
             foreach (var entry in existing)
             {
+                if (load.Token.IsCancellationRequested) break;
                 var loadProgress = CreateLoadProgress(entry.FilePath, projectLoadIndex, existing.Count);
+                ILayer? layer = null;
+                bool added = false;
+                string? rebuiltPath = null;
                 try
                 {
-                    var layer = await Task.Run(async () => await DataLoader.LoadAsync(entry.FilePath, loadProgress));
+                    if (entry.DisplayCrs != null && IsRasterPath(entry.FilePath))
+                    {
+                        // No need to build overviews or compute display statistics on the full
+                        // original before constructing its on-demand map view.
+                        layer = await CreateDisplayLayerAsync(null, entry.FilePath, entry.Name,
+                            entry.DisplayCrs, load.Token);
+                    }
+                    else
+                    {
+                        layer = await LoadLayerCancellableAsync(entry.FilePath, loadProgress, load.Token);
+                        if (layer != null && entry.DisplayCrs != null)
+                            layer = await ReprojectLayerToMapAsync(layer, entry.FilePath, entry.Name,
+                                entry.DisplayCrs, load.Token);
+                    }
                     if (layer == null) continue;
 
+                    if (entry.DisplayCrs != null)
+                    {
+                        rebuiltPath = GetRasterProvider(layer)?.FilePath ?? GetVectorFilePath(layer);
+                        if (rebuiltPath != null) _rebuiltViews.Add(rebuiltPath);
+                    }
                     layer.Name = entry.Name;
                     layer.Enabled = entry.IsVisible;
-
-                    // Apply raster settings
-                    if (entry.Type == "raster")
-                    {
-                        Providers.GdalRasterProvider? rp = null;
-                        if (layer is Mapsui.Layers.Layer l)
-                            rp = l.DataSource as Providers.GdalRasterProvider;
-                        rp ??= layer.Tag as Providers.GdalRasterProvider;
-
-                        if (rp != null)
-                        {
-                            if (entry.StretchType != null &&
-                                Enum.TryParse<Services.StretchType>(entry.StretchType, out var st))
-                                rp.ChangeStretch(st);
-                            if (entry.ColorRamp != null &&
-                                Enum.TryParse<Services.ColorRampType>(entry.ColorRamp, out var cr))
-                                rp.ChangeColorRamp(cr);
-                            if (entry.BandIndexes is { Length: 3 })
-                                rp.ChangeBands(entry.BandIndexes);
-                            if (entry.Opacity.HasValue)
-                                rp.ChangeOpacity(entry.Opacity.Value);
-                        }
-                    }
-
-                    string crs = GetLayerCrs(layer);
-                    layer = await ResolveCrsMismatchAsync(layer, entry.FilePath, entry.Name);
+                    layer = await ResolveCrsMismatchAsync(layer, entry.FilePath, entry.Name, load.Token);
                     if (layer == null) continue;
+                    load.Token.ThrowIfCancellationRequested();
                     ApplySavedRasterSettings(layer, entry);
                     AddLayerToRenderer(layer);
                     AddLayerItem(layer);
+                    added = true;
+                }
+                catch (Exception) when (load.Token.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -2310,6 +2654,8 @@ namespace GeoVision
                 }
                 finally
                 {
+                    if (!added && layer != null) DisposeUntrackedLayer(layer);
+                    if (!added && rebuiltPath != null) ReleaseRebuiltView(rebuiltPath);
                     projectLoadIndex++;
                 }
             }
@@ -2319,20 +2665,23 @@ namespace GeoVision
                 var extent = GetLayersExtent();
                 if (extent != null)
                 {
-                    if (GpuRasterMap.HasRasterLayers)
+                    if (GpuRasterMap.HasVisibleContent)
                         GpuRasterMap.ZoomToExtent(extent);
                     else
                         MapControl.Map?.Navigator.ZoomToBox(extent, MBoxFit.Fit, 200);
                 }
                 MapControl.Refresh();
             }
-            HideProgress();
-            _currentProjectPath = Path.GetFullPath(projectPath);
-            AddRecentProject(_currentProjectPath);
+            // Never silently overwrite a complete project with a partial/cancelled reload.
+            return !load.Token.IsCancellationRequested && _layerItems.Count == project.Layers.Count;
         }
+
+        private static bool IsRasterPath(string path)
+            => Path.GetExtension(path).ToLowerInvariant() is ".tif" or ".tiff" or ".vrt";
 
         private void OnAddDataClick(object sender, RoutedEventArgs e)
         {
+            if (!CanStartOperation()) return;
             var dlg = new OpenFileDialog
             {
                 Title = "添加数据",
@@ -2347,27 +2696,41 @@ namespace GeoVision
 
         private async void LoadFilesAsync(string[] filePaths)
         {
-            ShowProgress("正在加载...");
+            if (_activeLoad != null || IsPythonProcessRunning())
+            {
+                CanStartOperation();
+                return;
+            }
+            using var load = new LoadSession(this, "正在加载...");
             await Dispatcher.Yield(DispatcherPriority.Render);
             int fileIndex = 0;
             foreach (var path in filePaths)
             {
+                if (load.Token.IsCancellationRequested) break;
                 var loadProgress = CreateLoadProgress(path, fileIndex, filePaths.Length);
+                ILayer? layer = null;
+                bool added = false;
                 try
                 {
-                    var layer = await Task.Run(async () => await DataLoader.LoadAsync(path, loadProgress));
+                    layer = await LoadLayerCancellableAsync(path, loadProgress, load.Token);
                     if (layer != null)
                     {
-                        layer = await ResolveCrsMismatchAsync(layer, path, Path.GetFileName(path));
+                        layer = await ResolveCrsMismatchAsync(layer, path, Path.GetFileName(path), load.Token);
                         if (layer == null) continue;
+                        load.Token.ThrowIfCancellationRequested();
                         AddLayerToRenderer(layer);
                         AddLayerItem(layer);
+                        added = true;
                     }
                     else
                     {
                         MessageBox.Show($"不支持的文件格式: {Path.GetExtension(path)}",
                                         "GeoVision", MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
+                }
+                catch (Exception) when (load.Token.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -2376,6 +2739,7 @@ namespace GeoVision
                 }
                 finally
                 {
+                    if (!added && layer != null) DisposeUntrackedLayer(layer);
                     fileIndex++;
                 }
             }
@@ -2385,7 +2749,7 @@ namespace GeoVision
                 var extent = GetLayersExtent();
                 if (extent != null)
                 {
-                    if (GpuRasterMap.HasRasterLayers)
+                    if (GpuRasterMap.HasVisibleContent)
                         GpuRasterMap.ZoomToExtent(extent);
                     else
                         MapControl.Map?.Navigator.ZoomToBox(extent, MBoxFit.Fit, 200);
@@ -2393,7 +2757,19 @@ namespace GeoVision
                 MapControl.Refresh();
             }
 
-            HideProgress();
+            // The load session hides the panel and discards pending progress.
+        }
+
+        private static async Task<ILayer?> LoadLayerCancellableAsync(
+            string path, IProgress<(int percent, string label)> progress, CancellationToken token)
+        {
+            var layer = await Task.Run(() => DataLoader.LoadAsync(path, progress, token), token);
+            if (token.IsCancellationRequested)
+            {
+                if (layer != null) DisposeUntrackedLayer(layer);
+                token.ThrowIfCancellationRequested();
+            }
+            return layer;
         }
 
         private string? _mapCrs;
@@ -2401,8 +2777,10 @@ namespace GeoVision
         private async Task<ILayer?> ResolveCrsMismatchAsync(
             ILayer layer,
             string sourcePath,
-            string fileName)
+            string fileName,
+            CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string layerCrs = GetLayerCrs(layer);
             if (string.IsNullOrWhiteSpace(layerCrs) || layerCrs == "未知") return layer;
 
@@ -2418,16 +2796,16 @@ namespace GeoVision
             _mapCrs = referenceCrs;
             string keyMap = CoordinateConverter.GetEpsgComparisonKey(referenceCrs);
             string keyLayer = CoordinateConverter.GetEpsgComparisonKey(layerCrs);
-            if (!string.IsNullOrEmpty(keyMap) &&
-                string.Equals(keyMap, keyLayer, StringComparison.OrdinalIgnoreCase))
+            if ((!string.IsNullOrEmpty(keyMap) &&
+                 string.Equals(keyMap, keyLayer, StringComparison.OrdinalIgnoreCase)) ||
+                SpatialReferenceHelper.AreSame(referenceCrs, layerCrs))
                 return layer;
 
             string mapName = CoordinateConverter.GetCrsDisplayName(referenceCrs);
             string layerName = CoordinateConverter.GetCrsDisplayName(layerCrs);
-            bool canReproject = GetRasterProvider(layer) != null &&
-                                File.Exists(sourcePath) &&
-                                SpatialReferenceHelper.TryParse(referenceCrs, out _, out _);
-            var dialog = new Dialogs.CrsMismatchDialog(fileName, mapName, layerName, canReproject)
+            bool isRaster = GetRasterProvider(layer) != null;
+            bool canReproject = CanReprojectLayer(layer, sourcePath, referenceCrs);
+            var dialog = new Dialogs.CrsMismatchDialog(fileName, mapName, layerName, canReproject, isRaster)
             {
                 Owner = this
             };
@@ -2440,44 +2818,71 @@ namespace GeoVision
             if (dialog.Action != Dialogs.CrsMismatchAction.Reproject || !canReproject)
                 return layer;
 
-            string tempDirectory = Path.Combine(Path.GetTempPath(), "GeoVision", "reprojected");
-            Directory.CreateDirectory(tempDirectory);
-            string tempPath = Path.Combine(
-                tempDirectory,
-                $"{Path.GetFileNameWithoutExtension(sourcePath)}_to_{SanitizeFileName(referenceCrs)}_{Guid.NewGuid():N}.tif");
+            return await ReprojectLayerToMapAsync(layer, sourcePath, fileName, referenceCrs, cancellationToken);
+        }
+
+        private static bool CanReprojectLayer(ILayer layer, string path, string target)
+            => (GetRasterProvider(layer) != null || GetShapeProvider(layer) != null || GetVectorProvider(layer) != null) &&
+               File.Exists(path) && SpatialReferenceHelper.TryParse(target, out var details, out _) &&
+               details?.Type is "投影坐标系" or "地理坐标系";
+
+        private Task<ILayer> ReprojectLayerToMapAsync(ILayer layer, string sourcePath, string fileName,
+            string referenceCrs, CancellationToken cancellationToken)
+            => CreateDisplayLayerAsync(layer, sourcePath, fileName, referenceCrs, cancellationToken);
+
+        private async Task<ILayer> CreateDisplayLayerAsync(ILayer? layer, string sourcePath, string fileName,
+            string referenceCrs, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            bool isRaster = layer == null || GetRasterProvider(layer) != null;
+
+            string? tempPath = null;
 
             try
             {
                 ShowProgress($"正在将 {fileName} 重投影到当前地图坐标系...");
+                var session = _activeLoad;
                 var progress = new Progress<int>(percent =>
-                    UpdateProgress($"正在重投影 {fileName}...", percent));
-                await Services.RasterReprojectionService.RunAsync(
-                    new Services.RasterReprojectionRequest(
-                        sourcePath,
-                        tempPath,
-                        referenceCrs,
-                        "bilinear",
-                        null,
-                        true),
-                    process => SetRunningPythonProcess(process),
-                    progress);
-                _runningPythonProcess = null;
+                {
+                    if (cancellationToken.IsCancellationRequested || !ReferenceEquals(session, _activeLoad)) return;
+                    UpdateProgress($"正在重投影 {fileName}...", percent);
+                });
+                if (isRaster)
+                {
+                    tempPath = await VirtualRasterReprojectionService.CreateAsync(sourcePath,
+                        referenceCrs, progress, cancellationToken);
+                }
+                else
+                {
+                    string tempDirectory = Path.Combine(Path.GetTempPath(), "GeoVision", "reprojected");
+                    Directory.CreateDirectory(tempDirectory);
+                    tempPath = Path.Combine(tempDirectory,
+                        $"{Path.GetFileNameWithoutExtension(sourcePath)}_to_{SanitizeFileName(referenceCrs)}_{Guid.NewGuid():N}.geojson");
+                    await ReprojectVectorLayerAsync(layer!, sourcePath, tempPath, referenceCrs,
+                        new InlineProgress<(int percent, string label)>(value => ((IProgress<int>)progress).Report(value.percent)), cancellationToken);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
 
-                DisposeUntrackedLayer(layer);
                 var loadProgress = CreateLoadProgress(tempPath, 0, 1);
-                var reprojected = await Task.Run(async () =>
-                    await DataLoader.LoadAsync(tempPath, loadProgress));
+                var reprojected = await LoadLayerCancellableAsync(tempPath, loadProgress, cancellationToken);
                 if (reprojected == null)
-                    throw new InvalidDataException("重投影完成，但无法重新加载结果影像。");
+                    throw new InvalidDataException("重投影完成，但无法重新加载结果图层。");
+                if (!SpatialReferenceHelper.AreSame(GetLayerCrs(reprojected), referenceCrs))
+                {
+                    DisposeUntrackedLayer(reprojected);
+                    throw new InvalidDataException("重投影结果的坐标系校验失败，未加载该结果。");
+                }
 
-                reprojected.Name = layer.Name;
-                reprojected.Enabled = layer.Enabled;
+                reprojected.Name = layer?.Name ?? fileName;
+                reprojected.Enabled = layer?.Enabled ?? true;
+                _displayProjections.Add(reprojected, new DisplayProjection(Path.GetFullPath(sourcePath), referenceCrs));
+                if (layer != null) DisposeUntrackedLayer(layer);
                 return reprojected;
             }
             catch
             {
                 _runningPythonProcess = null;
-                TryDeleteTempRaster(tempPath);
+                if (tempPath != null) DeleteDisplayFiles(tempPath);
                 throw;
             }
         }
@@ -2488,6 +2893,12 @@ namespace GeoVision
                 rasterProvider.Dispose();
         }
 
+        private static Task ReprojectVectorLayerAsync(ILayer layer, string source, string output, string target,
+            IProgress<(int percent, string label)>? progress, CancellationToken token)
+            => GetVectorProvider(layer) is { } provider
+                ? VectorSnapshotReprojection.RunAsync(provider, output, target, progress, token)
+                : VectorReprojectionService.RunAsync(new(source, output, target), progress, token);
+
         private static string SanitizeFileName(string value)
         {
             string safe = string.IsNullOrWhiteSpace(value) ? "map" : value;
@@ -2496,15 +2907,19 @@ namespace GeoVision
             return safe.Length > 48 ? safe[..48] : safe;
         }
 
-        private static void TryDeleteTempRaster(string path)
+        private void ReleaseRebuiltView(string path)
         {
-            try
-            {
-                if (File.Exists(path)) File.Delete(path);
-                if (File.Exists(path + ".msk")) File.Delete(path + ".msk");
-                if (File.Exists(path + ".ovr")) File.Delete(path + ".ovr");
-            }
-            catch { }
+            if (_rebuiltViews.Remove(path)) DeleteDisplayFiles(path);
+        }
+
+        private static void DeleteDisplayFiles(string path)
+        {
+            if (Path.GetExtension(path).Equals(".vrt", StringComparison.OrdinalIgnoreCase))
+                VirtualRasterReprojectionService.DeleteCache(path);
+            else if (Path.GetExtension(path).Equals(".geojson", StringComparison.OrdinalIgnoreCase) &&
+                     string.Equals(Path.GetDirectoryName(path), Path.Combine(Path.GetTempPath(), "GeoVision", "reprojected"),
+                         StringComparison.OrdinalIgnoreCase))
+                RasterOutputCommit.TryDelete(path);
         }
 
         private static void ApplySavedRasterSettings(ILayer layer, Models.LayerEntry entry)
@@ -2537,7 +2952,7 @@ namespace GeoVision
             if (!string.IsNullOrWhiteSpace(rasterCrs))
                 return rasterCrs;
 
-            string? vectorCrs = GetShapeProvider(layer)?.CRS;
+            string? vectorCrs = GetShapeProvider(layer)?.CRS ?? GetVectorProvider(layer)?.CRS;
             return string.IsNullOrWhiteSpace(vectorCrs) ? "未知" : vectorCrs;
         }
 
@@ -2547,6 +2962,7 @@ namespace GeoVision
             _mapCrs = firstCrs;
             if (MapControl.Map != null)
                 MapControl.Map.CRS = firstCrs ?? "EPSG:3857";
+            RenderAiScope();
         }
 
         private static Providers.GdalRasterProvider? GetRasterProvider(ILayer? layer)
@@ -2557,6 +2973,9 @@ namespace GeoVision
             rp ??= layer?.Tag as Providers.GdalRasterProvider;
             return rp;
         }
+
+        private static VectorFeatureProvider? GetVectorProvider(ILayer? layer)
+            => (layer as Mapsui.Layers.Layer)?.DataSource as VectorFeatureProvider;
 
         private static Services.DataLoader.ShapeFileProvider? GetShapeProvider(ILayer? layer)
         {
@@ -2581,6 +3000,7 @@ namespace GeoVision
 
         private void RemoveLayerFromRenderer(LayerItem item)
         {
+            if (_polygonRequest != null) CancelPolygonClip();
             if (GetRasterProvider(item.Layer) is { } rp)
             {
                 if (ReferenceEquals(rp, _swipeLeftProvider) ||
@@ -2598,6 +3018,7 @@ namespace GeoVision
 
         private void DisposeLayerItem(LayerItem item)
         {
+            string? path = GetRasterProvider(item.Layer)?.FilePath ?? GetVectorFilePath(item.Layer);
             if (GetRasterProvider(item.Layer) is { } provider &&
                 _bandDisplayDialogs.Remove(provider, out var displayDialog))
             {
@@ -2607,6 +3028,7 @@ namespace GeoVision
             item.PropertyChanged -= OnLayerItemPropertyChanged;
             item.RasterProviderHandle?.Dispose();
             item.RasterProviderHandle = null;
+            if (path != null) ReleaseRebuiltView(path);
         }
 
         private void RefreshLayerRenderer(LayerItem item)
@@ -2666,6 +3088,7 @@ namespace GeoVision
         {
             var rp = GetRasterProvider(layer);
             var sfp = GetShapeProvider(layer);
+            var kml = GetVectorProvider(layer);
 
             string crs = "未知";
             IDisposable? rasterHandle = null;
@@ -2702,18 +3125,19 @@ namespace GeoVision
             {
                 crs = string.IsNullOrWhiteSpace(sfp.CRS) ? "未知" : sfp.CRS;
             }
+            else if (kml != null) crs = kml.CRS ?? "EPSG:4326";
 
             var item = new LayerItem
             {
                 Name = layer.Name,
                 IsVisible = layer.Enabled,
                 Layer = layer,
-                LayerGroup = rp != null ? "栅格图层" : sfp != null ? "矢量图层" : "其他图层",
+                LayerGroup = rp != null ? "栅格图层" : sfp != null || kml != null ? "矢量图层" : "其他图层",
                 LayerTypeLabel = rp != null
                     ? $"{rp.TotalBands} 波段 · {rp.RasterWidth} x {rp.RasterHeight}"
                     : sfp != null
                         ? $"矢量 · {sfp.FeatureCount} 个要素"
-                        : "图层",
+                        : kml != null ? $"{kml.FormatName} · {kml.FeatureCount} 个要素" : "图层",
                 Crs = CoordinateConverter.GetCrsDisplayName(crs),
                 RasterProviderHandle = rasterHandle,
                 Legend = legend
@@ -2739,9 +3163,25 @@ namespace GeoVision
 
         private void SaveProject(string filePath)
         {
-            var project = new Models.ProjectFile();
+            _lastSaveSucceeded = false;
+            try
+            {
+                ProjectStorage.Write(filePath, BuildProject(filePath));
+                _currentProjectPath = Path.GetFullPath(filePath);
+                _lastSaveSucceeded = true;
+                AddRecentProject(_currentProjectPath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"保存失败:\n{ex.Message}", "GeoVision",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private Models.ProjectFile BuildProject(string filePath)
+        {
+            var project = new Models.ProjectFile { Version = 3 };
             string projectDirectory = Path.GetDirectoryName(Path.GetFullPath(filePath))!;
-            project.Version = 2;
 
             // Layer list is shown top-to-bottom; save bottom-to-top so reload preserves draw order.
             foreach (var item in _layerItems.Reverse())
@@ -2760,7 +3200,7 @@ namespace GeoVision
 
                 if (rp != null)
                 {
-                    entry.FilePath = ToProjectLayerPath(projectDirectory, rp.FilePath);
+                    entry.FilePath = rp.FilePath;
                     entry.Type = "raster";
                     entry.StretchType = rp.CurrentStretchType.ToString();
                     entry.ColorRamp = rp.Stretch.ColorRamp.ToString();
@@ -2770,13 +3210,13 @@ namespace GeoVision
                 }
                 else if (sfp != null)
                 {
-                    entry.FilePath = ToProjectLayerPath(projectDirectory, sfp.FilePath);
+                    entry.FilePath = sfp.FilePath;
                     entry.Type = "vector";
                 }
                 else if (layer.Tag is string vectorPath &&
-                         Path.GetExtension(vectorPath).ToLowerInvariant() is ".geojson" or ".json")
+                         Path.GetExtension(vectorPath).ToLowerInvariant() is ".geojson" or ".json" or ".kml")
                 {
-                    entry.FilePath = ToProjectLayerPath(projectDirectory, vectorPath);
+                    entry.FilePath = vectorPath;
                     entry.Type = "vector";
                 }
                 else
@@ -2784,23 +3224,22 @@ namespace GeoVision
                     continue;
                 }
 
+                if (_displayProjections.TryGetValue(layer, out var projection))
+                {
+                    entry.FilePath = projection.SourcePath;
+                    entry.DisplayCrs = ProjectStorage.ValidateCrs(projection.TargetCrs);
+                }
+                ProjectStorage.ResolveDisplaySource(entry);
+                if (entry.Type == "vector")
+                    entry.FilePath = ProjectStorage.PreserveLegacyVector(entry.FilePath, filePath);
+                entry.FilePath = ToProjectLayerPath(projectDirectory, entry.FilePath);
                 project.Layers.Add(entry);
             }
-
-            try
-            {
-                var json = JsonSerializer.Serialize(project,
-                    new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(filePath, json);
-                _currentProjectPath = Path.GetFullPath(filePath);
-                _lastSaveSucceeded = true;
-                AddRecentProject(_currentProjectPath);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"保存失败:\n{ex.Message}", "GeoVision",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-            }
+            if (project.Layers.Any(e => e.DisplayCrs != null) && !string.IsNullOrWhiteSpace(_mapCrs) &&
+                SpatialReferenceHelper.TryParse(_mapCrs, out var map, out _) &&
+                map?.Type is "地理坐标系" or "投影坐标系")
+                project.MapCrs = map.CanonicalInput;
+            return project;
         }
 
         private static string ResolveProjectLayerPath(string projectDirectory, string filePath)
@@ -2821,7 +3260,7 @@ namespace GeoVision
 
         private void OnZoomInClick(object sender, RoutedEventArgs e)
         {
-            if (GpuRasterMap.HasRasterLayers)
+            if (GpuRasterMap.HasVisibleContent)
                 GpuRasterMap.ZoomIn();
             else
                 MapControl.Map?.Navigator.ZoomIn(200);
@@ -2829,7 +3268,7 @@ namespace GeoVision
 
         private void OnZoomOutClick(object sender, RoutedEventArgs e)
         {
-            if (GpuRasterMap.HasRasterLayers)
+            if (GpuRasterMap.HasVisibleContent)
                 GpuRasterMap.ZoomOut();
             else
                 MapControl.Map?.Navigator.ZoomOut(200);
@@ -2840,7 +3279,7 @@ namespace GeoVision
             var extent = GetLayersExtent();
             if (extent != null)
             {
-                if (GpuRasterMap.HasRasterLayers)
+                if (GpuRasterMap.HasVisibleContent)
                     GpuRasterMap.ZoomToExtent(extent);
                 else
                     MapControl.Map?.Navigator.ZoomToBox(extent, MBoxFit.Fit, 200);
@@ -2865,6 +3304,7 @@ namespace GeoVision
 
             foreach (var layer in MapControl.Map.Layers)
             {
+                if (!layer.Enabled || IsIdentifyHighlightLayer(layer)) continue;
                 var layerExtent = layer.Extent;
                 if (layerExtent == null) continue;
                 combined = combined == null
@@ -2985,7 +3425,7 @@ namespace GeoVision
 
             bool hasAttrTable = false;
             if (_rightClickedItem.Layer is Mapsui.Layers.Layer l)
-                hasAttrTable = l.DataSource is Services.DataLoader.ShapeFileProvider ||
+                hasAttrTable = l.DataSource is Services.DataLoader.ShapeFileProvider or VectorFeatureProvider ||
                                IsGeoJsonLayer(_rightClickedItem.Layer);
             if (!hasAttrTable)
                 hasAttrTable = _rightClickedItem.Layer?.Tag is Services.DataLoader.ShapeFileProvider ||
@@ -3080,7 +3520,8 @@ namespace GeoVision
             {
                 if (rp.GetExtent() is { } rasterExtent)
                 {
-                    GpuRasterMap.ZoomToExtent(rasterExtent);
+                    if (GpuRasterMap.HasVisibleContent) GpuRasterMap.ZoomToExtent(rasterExtent);
+                    else MapControl.Map?.Navigator.ZoomToBox(rasterExtent, MBoxFit.Fit, 200);
                 }
                 return;
             }
@@ -3164,6 +3605,13 @@ namespace GeoVision
         {
             if (GetLayerItemFromSender(sender) is not { } item)
                 return;
+
+            if (GetVectorProvider(item.Layer) is { } kml)
+            {
+                new Dialogs.AttributeTableDialog(item.Name, kml.CreateAttributeTable(), kml.FeatureCount)
+                    { Owner = this }.Show();
+                return;
+            }
 
             Services.DataLoader.ShapeFileProvider? sfp = null;
             if (item.Layer is Mapsui.Layers.Layer l && l.DataSource is Services.DataLoader.ShapeFileProvider p)
@@ -3361,6 +3809,13 @@ namespace GeoVision
                 featureCount = sfp.FeatureCount;
                 encoding = sfp.Encoding.WebName;
             }
+            else if (GetVectorProvider(item.Layer) is { } kml)
+            {
+                layerType = $"{kml.FormatName} 矢量（二维显示）";
+                filePath = kml.FilePath;
+                featureCount = kml.FeatureCount;
+                encoding = kml.FormatName == "KML" ? "XML 声明编码" : "UTF-8";
+            }
             else
             {
                 layerType = "未知";
@@ -3372,7 +3827,7 @@ namespace GeoVision
             bool isLonLat = false;
             if (extent != null)
             {
-                string rawCrs = (rp?.RasterCrs ?? sfp?.CRS) ?? "";
+                string rawCrs = (rp?.RasterCrs ?? sfp?.CRS ?? GetVectorProvider(item.Layer)?.CRS) ?? "";
                 if (!string.IsNullOrEmpty(rawCrs) && rawCrs != "未知")
                 {
                     var corners = new[]
